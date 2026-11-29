@@ -4,6 +4,7 @@ export type ModuleId =
   | 'projects'
   | 'learning'
   | 'tasks'
+  | 'portfolio'
   | 'staff'
   | 'org-chart'
   | 'announcements'
@@ -177,6 +178,7 @@ export interface Task {
   attachments: TaskAttachment[];
   archived: boolean;
   order: number;
+  completedAt?: string | null; // YYYY-MM-DD actual completion date
   updatedAt: string;
 }
 
@@ -289,6 +291,42 @@ export interface BrandingSettings {
   theme: 'light' | 'dark';
 }
 
+export type ProductOwnershipRole = 'Primary' | 'Backup' | 'Implementation' | 'Support';
+export type ProductHoldingStatus = 'Active' | 'Handed Over';
+
+export interface ProductHolding {
+  id: string;
+  userId: string;
+  productId: string;
+  role: ProductOwnershipRole;
+  status: ProductHoldingStatus;
+  assignedDate: string; // YYYY-MM-DD
+  notes: string;
+  updatedAt: string;
+}
+
+export type AccomplishmentCategory =
+  | 'Delivery'
+  | 'System Ownership'
+  | 'Process Improvement'
+  | 'Mentorship'
+  | 'Recognition';
+
+export interface AnnualAccomplishment {
+  id: string;
+  userId: string;
+  year: number;
+  title: string;
+  category: AccomplishmentCategory;
+  projectId?: string | null;
+  productId?: string | null;
+  date: string; // YYYY-MM-DD
+  impact: string;
+  managerNotes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ToastMessage {
   id: string;
   title: string;
@@ -313,5 +351,7 @@ export interface AppState {
   filterPresets: ProjectFilterPreset[];
   courses: Course[];
   enrollments: Enrollment[];
+  productHoldings: ProductHolding[];
+  accomplishments: AnnualAccomplishment[];
   auditLogs: AuditLogEntry[];
 }

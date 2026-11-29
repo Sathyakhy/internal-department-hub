@@ -3,6 +3,7 @@ import { ModuleId, ModulePermissions, PermissionLevel, Role, Task, User } from '
 export const ALL_MODULES: { id: ModuleId; label: string; group: 'Core' | 'Workspace' | 'People' | 'Administration' }[] = [
   { id: 'dashboard', label: 'Dashboard', group: 'Core' },
   { id: 'onboarding', label: 'Onboarding Hub', group: 'Core' },
+  { id: 'portfolio', label: 'My Portfolio', group: 'Workspace' },
   { id: 'projects', label: 'Projects', group: 'Workspace' },
   { id: 'tasks', label: 'My Tasks', group: 'Workspace' },
   { id: 'learning', label: 'Learning (LMS)', group: 'Workspace' },
@@ -50,6 +51,35 @@ export function canViewModule(user: User | undefined, roles: Role[], moduleId: M
 
 export function canEditModule(user: User | undefined, roles: Role[], moduleId: ModuleId): boolean {
   return LEVEL_RANK[getEffectivePermission(user, roles, moduleId)] >= LEVEL_RANK.edit;
+}
+
+/**
+ * Returns all direct and indirect subordinate user IDs beneath `managerUserId`
+ * in the org chart (`managerId` hierarchy), guarded against cycles.
+ */
+export function getDescendantReportIds(users: User[], managerUserId: string): Set<string> {
+  const childrenMap = new Map<string, string[]>();
+  for (const u of users) {
+    if (!u.managerId) continue;
+    const list = childrenMap.get(u.managerId) ?? [];
+    list.push(u.id);
+    childrenMap.set(u.managerId, list);
+  }
+
+  const result = new Set<string>();
+  const queue: string[] = [...(childrenMap.get(managerUserId) ?? [])];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (id === managerUserId || result.has(id)) continue;
+    result.add(id);
+    const next = childrenMap.get(id);
+    if (next) {
+      for (const childId of next) {
+        if (!result.has(childId)) queue.push(childId);
+      }
+    }
+  }
+  return result;
 }
 
 /**
@@ -118,6 +148,34 @@ export function getTaskScheduleConflicts(task: Task, allTasks: Task[]): Schedule
 
 export function isTaskOverdue(task: Task, todayStr = new Date().toISOString().slice(0, 10)): boolean {
   return task.status !== 'done' && !task.archived && Boolean(task.dueDate) && task.dueDate < todayStr;
+}
+
+/**
+ * Resolves the effective completion date (YYYY-MM-DD) for a completed task,
+ * preferring explicit `completedAt` and falling back to `updatedAt` or `dueDate`.
+ */
+export function getTaskCompletionDate(task: Pick<Task, 'completedAt' | 'updatedAt' | 'dueDate'>): string {
+  const raw = task.completedAt || task.updatedAt || task.dueDate || '';
+  return raw.slice(0, 10);
+}
+
+/**
+ * Resolves the YYYY completion year for KPIs and Annual Accomplishment Records.
+ */
+export function getTaskCompletionYear(task: Pick<Task, 'completedAt' | 'updatedAt' | 'dueDate'>): string {
+  return getTaskCompletionDate(task).slice(0, 4);
+}
+
+export type CalendarQuarter = 1 | 2 | 3 | 4;
+
+/**
+ * Returns standard calendar quarter (1–4) for a YYYY-MM-DD / ISO date string.
+ */
+export function getCalendarQuarter(dateStr: string | null | undefined): CalendarQuarter | null {
+  if (!dateStr || dateStr.length < 7) return null;
+  const month = Number(dateStr.slice(5, 7));
+  if (!Number.isFinite(month) || month < 1 || month > 12) return null;
+  return (Math.ceil(month / 3) as CalendarQuarter);
 }
 
 export function downloadCsv(filename: string, headers: string[], rows: (string | number | boolean | null | undefined)[][]) {

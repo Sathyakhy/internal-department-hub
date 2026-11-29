@@ -28,6 +28,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { supabase } from '../../integrations/supabase/client';
 import { useAppStore } from '../../store/useAppStore';
 import {
   CompletionRule,
@@ -45,9 +46,94 @@ import { UserAvatar } from '../common/UserAvatar';
 
 type LmsTab = 'catalog' | 'builder' | 'reporting';
 
-const MAX_LESSON_FILE_BYTES = 1_500_000;
+const LMS_STORAGE_BUCKET = 'lms-media';
+const MAX_LESSON_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB via Supabase Storage
+const MAX_INLINE_FALLBACK_BYTES = 5_000_000; // 5 MB inline fallback if Storage bucket is not yet created
 
-const dataUrlToBlob = (dataUrl: string): { blob: Blob; mimeType: string } => {
+const resolveVideoSource = (
+  raw: string
+): { mode: 'video' | 'iframe'; src: string; externalUrl?: string } => {
+  const url = raw.trim();
+  if (url.startsWith('data:video')) {
+    return { mode: 'video', src: url };
+  }
+
+  const cleanPath = url.split('?')[0].split('#')[0].toLowerCase();
+  if (/\.(mp4|webm|mov|m4v|ogg|ogv)$/i.test(cleanPath)) {
+    return { mode: 'video', src: url, externalUrl: url };
+  }
+
+  // YouTube watch / short / share links -> embed URL
+  const ytWatch = /(?:youtube\.com\/watch\?(?:.*&)?v=|youtu\.be\/|youtube\.com\/shorts\/)([A-Za-z0-9_-]{6,})/i.exec(
+    url
+  );
+  if (ytWatch?.[1]) {
+    return {
+      mode: 'iframe',
+      src: `https://www.youtube.com/embed/${ytWatch[1]}`,
+      externalUrl: url,
+    };
+  }
+
+  // Vimeo -> embed URL
+  const vimeoMatch = /vimeo\.com\/(?:video\/)?(\d+)/i.exec(url);
+  if (vimeoMatch?.[1] && !url.includes('player.vimeo.com')) {
+    return {
+      mode: 'iframe',
+      src: `https://player.vimeo.com/video/${vimeoMatch[1]}`,
+      externalUrl: url,
+    };
+  }
+
+  // Loom -> embed URL
+  const loomMatch = /loom\.com\/share\/([A-Za-z0-9]+)/i.exec(url);
+  if (loomMatch?.[1]) {
+    return {
+      mode: 'iframe',
+      src: `https://www.loom.com/embed/${loomMatch[1]}`,
+      externalUrl: url,
+    };
+  }
+
+  // Google Drive file -> /preview embed
+  const driveMatch =
+    /drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/i.exec(url) ||
+    /drive\.google\.com\/open\?(?:.*&)?id=([A-Za-z0-9_-]+)/i.exec(url);
+  if (driveMatch?.[1]) {
+    return {
+      mode: 'iframe',
+      src: `https://drive.google.com/file/d/${driveMatch[1]}/preview`,
+      externalUrl: url,
+    };
+  }
+
+  return { mode: 'iframe', src: url, externalUrl: url };
+};
+
+const normalizePdfUrl = (raw: string): string => {
+  const url = raw.trim();
+  const driveMatch =
+    /drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/i.exec(url) ||
+    /drive\.google\.com\/open\?(?:.*&)?id=([A-Za-z0-9_-]+)/i.exec(url);
+  if (driveMatch?.[1]) {
+    return `https://drive.google.com/file/d/${driveMatch[1]}/preview`;
+  }
+  return url;
+};
+
+const estimateDataUrlBytes = (dataUrl: string): number => {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) return dataUrl.length;
+  const payloadLen = dataUrl.length - commaIdx - 1;
+  return dataUrl.slice(0, commaIdx).includes(';base64')
+    ? Math.round((payloadLen * 3) / 4)
+    : payloadLen;
+};
+
+const dataUrlToBlob = (
+  dataUrl: string,
+  mimeOverride?: string
+): { blob: Blob; mimeType: string } => {
   const commaIdx = dataUrl.indexOf(',');
   if (commaIdx === -1) {
     throw new Error('Invalid data URL');
@@ -55,7 +141,11 @@ const dataUrlToBlob = (dataUrl: string): { blob: Blob; mimeType: string } => {
   const header = dataUrl.slice(5, commaIdx);
   const payload = dataUrl.slice(commaIdx + 1);
   const isBase64 = header.includes(';base64');
-  const mimeType = header.split(';')[0] || 'application/octet-stream';
+  const detectedMime = header.split(';')[0] || 'application/octet-stream';
+  const mimeType =
+    mimeOverride && (detectedMime === 'application/octet-stream' || !detectedMime)
+      ? mimeOverride
+      : detectedMime;
 
   if (isBase64) {
     const binary = atob(payload);
@@ -104,6 +194,8 @@ export const LearningView: React.FC = () => {
   // Course Builder State
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
   const [staffSearch, setStaffSearch] = useState('');
+  const [lessonUploadErrors, setLessonUploadErrors] = useState<Record<string, string>>({});
+  const [uploadingLessonId, setUploadingLessonId] = useState<string | null>(null);
   const [builderForm, setBuilderForm] = useState<Omit<Course, 'id' | 'createdAt'>>({
     title: '',
     category: 'Technical Engineering',
@@ -188,15 +280,15 @@ export const LearningView: React.FC = () => {
       return null;
     }
     const content = activePlayerLesson.content.trim();
-    if (content.startsWith('data:application/pdf')) {
+    if (content.startsWith('data:application/pdf') || content.startsWith('data:application/octet-stream')) {
       try {
-        const { blob } = dataUrlToBlob(content);
+        const { blob } = dataUrlToBlob(content, 'application/pdf');
         return { url: URL.createObjectURL(blob), isObjectUrl: true };
       } catch {
         return null;
       }
     }
-    return { url: content, isObjectUrl: false };
+    return { url: normalizePdfUrl(content), isObjectUrl: false };
   }, [activePlayerLesson]);
 
   useEffect(() => {
@@ -251,6 +343,7 @@ export const LearningView: React.FC = () => {
 
   const openBuilderForCourse = (course: Course | null) => {
     setStaffSearch('');
+    setLessonUploadErrors({});
     if (course) {
       setEditingCourse(course);
       setBuilderForm({
@@ -305,7 +398,14 @@ export const LearningView: React.FC = () => {
 
   const handleSaveCourseBuilder = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editable || !builderForm.title.trim()) return;
+    if (!editable) {
+      notify('You do not have edit permission to modify LMS courses.', 'error');
+      return;
+    }
+    if (!builderForm.title.trim()) {
+      notify('Please enter a Course Title before saving.', 'warning');
+      return;
+    }
     if (editingCourse) {
       updateCourse(editingCourse.id, builderForm);
     } else {
@@ -314,31 +414,166 @@ export const LearningView: React.FC = () => {
     }
   };
 
-  const handleUploadLessonMedia = (
+  const handleUploadLessonMedia = async (
     modIdx: number,
     lesIdx: number,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if (file.size > MAX_LESSON_FILE_BYTES) {
-      notify(
-        `File "${file.name}" (${(file.size / 1024 / 1024).toFixed(1)} MB) exceeds the 1.5 MB upload limit. Compress it or paste an external URL.`,
-        'error'
-      );
-      e.target.value = '';
+
+    const lesson = builderForm.modules[modIdx]?.lessons[lesIdx];
+    if (!lesson) return;
+
+    const setLessonError = (msg: string | null) => {
+      setLessonUploadErrors((prev) => {
+        const next = { ...prev };
+        if (msg) next[lesson.id] = msg;
+        else delete next[lesson.id];
+        return next;
+      });
+    };
+
+    if (file.size === 0) {
+      const msg = `Cannot upload "${file.name}" because the file is empty (0 bytes).`;
+      setLessonError(msg);
+      notify(msg, 'error');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result !== 'string') return;
-      const nextMods = [...builderForm.modules];
-      nextMods[modIdx].lessons[lesIdx].content = reader.result;
-      setBuilderForm({ ...builderForm, modules: nextMods });
-      notify(`Loaded media file "${file.name}"`);
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+
+    if (lesson.type === 'pdf') {
+      const isPdf =
+        file.type === 'application/pdf' ||
+        file.type === 'application/octet-stream' ||
+        file.name.toLowerCase().endsWith('.pdf');
+      if (!isPdf) {
+        const msg = `Cannot upload "${file.name}" to a PDF lesson. Please select a .pdf file or switch the lesson type.`;
+        setLessonError(msg);
+        notify(msg, 'error');
+        return;
+      }
+    }
+
+    if (lesson.type === 'video') {
+      const isVideo =
+        file.type.startsWith('video/') ||
+        /\.(mp4|webm|mov|m4v|ogg|ogv)$/i.test(file.name);
+      if (!isVideo) {
+        const msg = `Cannot upload "${file.name}" to a Video lesson. Please select a video file (MP4, WebM, MOV) or paste a YouTube, Vimeo, Loom, or Google Drive URL.`;
+        setLessonError(msg);
+        notify(msg, 'error');
+        return;
+      }
+    }
+
+    if (file.size > MAX_LESSON_UPLOAD_BYTES) {
+      const sizeMb = (file.size / 1024 / 1024).toFixed(1);
+      const msg = `File "${file.name}" (${sizeMb} MB) exceeds the 50 MB upload limit. Please compress the file under 50 MB or paste a YouTube, Vimeo, Google Drive, or SharePoint link.`;
+      setLessonError(msg);
+      notify(msg, 'error');
+      return;
+    }
+
+    const sizeMb = (file.size / 1024 / 1024).toFixed(1);
+    setUploadingLessonId(lesson.id);
+    setLessonError(null);
+
+    try {
+      // 1. Try direct binary upload to Supabase Storage ('lms-media') for up to 50 MB files
+      let storageFailureReason = '';
+      if (supabase) {
+        const safeName = file.name.replace(/[^a-zA-Z0-9._-]+/g, '_');
+        const objectPath = `courses/${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${safeName}`;
+        const contentType =
+          file.type ||
+          (lesson.type === 'pdf' ? 'application/pdf' : 'video/mp4');
+
+        const { error: uploadError } = await supabase.storage
+          .from(LMS_STORAGE_BUCKET)
+          .upload(objectPath, file, {
+            cacheControl: '3600',
+            upsert: false,
+            contentType,
+          });
+
+        if (!uploadError) {
+          const { data: pubData } = supabase.storage
+            .from(LMS_STORAGE_BUCKET)
+            .getPublicUrl(objectPath);
+          if (pubData?.publicUrl) {
+            setBuilderForm((prev) => {
+              const nextMods = prev.modules.map((m, mi) =>
+                mi === modIdx
+                  ? {
+                      ...m,
+                      lessons: m.lessons.map((l, li) =>
+                        li === lesIdx ? { ...l, content: pubData.publicUrl } : l
+                      ),
+                    }
+                  : m
+              );
+              return { ...prev, modules: nextMods };
+            });
+            notify(`Uploaded "${file.name}" (${sizeMb} MB) to cloud storage. Click Save Course to persist.`);
+            return;
+          }
+        } else {
+          storageFailureReason = uploadError.message || 'Storage upload unavailable';
+        }
+      }
+
+      // 2. Fallback to inline embedding when file <= 5 MB and Storage bucket is not yet set up
+      if (file.size <= MAX_INLINE_FALLBACK_BYTES) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () =>
+            reject(
+              new Error(
+                `Failed to read "${file.name}". Verify the file is not locked or corrupted and try again.`
+              )
+            );
+          reader.onload = () => {
+            if (typeof reader.result === 'string') resolve(reader.result);
+            else reject(new Error(`Failed to process "${file.name}" into a valid media format.`));
+          };
+          reader.readAsDataURL(file);
+        });
+
+        setBuilderForm((prev) => {
+          const nextMods = prev.modules.map((m, mi) =>
+            mi === modIdx
+              ? {
+                  ...m,
+                  lessons: m.lessons.map((l, li) =>
+                    li === lesIdx ? { ...l, content: dataUrl } : l
+                  ),
+                }
+              : m
+          );
+          return { ...prev, modules: nextMods };
+        });
+        notify(`Loaded "${file.name}" (${sizeMb} MB). Click Save Course to persist.`);
+        return;
+      }
+
+      // 3. File is between 5 MB and 50 MB and Supabase Storage bucket 'lms-media' is not enabled yet
+      const bucketHint = storageFailureReason
+        ? ` (${storageFailureReason})`
+        : '';
+      const msg = `File "${file.name}" is ${sizeMb} MB. Direct uploads between 5 MB and 50 MB require the "${LMS_STORAGE_BUCKET}" bucket in Supabase Storage${bucketHint}. Alternatively, paste a Google Drive, YouTube, Vimeo, or SharePoint link instead.`;
+      setLessonError(msg);
+      notify(msg, 'error');
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : `Failed to upload "${file.name}". Please try again.`;
+      setLessonError(msg);
+      notify(msg, 'error');
+    } finally {
+      setUploadingLessonId((prev) => (prev === lesson.id ? null : prev));
+    }
   };
 
   const handleExportReportingCsv = () => {
@@ -700,23 +935,46 @@ export const LearningView: React.FC = () => {
             </div>
           );
         }
+        const resolved = resolveVideoSource(lesson.content);
         return (
-          <div
-            className={
-              inFullscreen
-                ? 'w-full max-w-6xl mx-auto aspect-video max-h-[calc(100vh-120px)] rounded-lg overflow-hidden border border-neutral-200 dark:border-zinc-800 bg-black'
-                : 'aspect-video w-full rounded-lg overflow-hidden border border-neutral-200 dark:border-zinc-800 bg-black'
-            }
-          >
-            {lesson.content.startsWith('data:video') ? (
-              <video src={lesson.content} controls className="w-full h-full" />
-            ) : (
-              <iframe
-                src={lesson.content}
-                title={lesson.title}
-                className="w-full h-full"
-                allowFullScreen
-              />
+          <div className={inFullscreen ? 'w-full max-w-6xl mx-auto space-y-2' : 'space-y-2'}>
+            <div
+              className={
+                inFullscreen
+                  ? 'w-full aspect-video max-h-[calc(100vh-140px)] rounded-lg overflow-hidden border border-neutral-200 dark:border-zinc-800 bg-black'
+                  : 'aspect-video w-full rounded-lg overflow-hidden border border-neutral-200 dark:border-zinc-800 bg-black'
+              }
+            >
+              {resolved.mode === 'video' ? (
+                <video
+                  src={resolved.src}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="w-full h-full"
+                />
+              ) : (
+                <iframe
+                  src={resolved.src}
+                  title={lesson.title}
+                  className="w-full h-full"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                />
+              )}
+            </div>
+            {resolved.externalUrl && (
+              <div className="flex items-center justify-end">
+                <a
+                  href={resolved.externalUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs text-sky-600 dark:text-sky-400 hover:underline"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Open Video in New Tab</span>
+                </a>
+              </div>
             )}
           </div>
         );
@@ -794,14 +1052,28 @@ export const LearningView: React.FC = () => {
                     <div className="text-xs text-neutral-500">PDF Reference Document</div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setIsContentFullscreen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 hover:bg-white dark:hover:bg-zinc-900 text-neutral-700 dark:text-neutral-200 text-xs font-medium whitespace-nowrap shrink-0"
-                >
-                  <Maximize2 className="h-3.5 w-3.5" />
-                  <span>Fullscreen</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {pdfPreviewUrl && (
+                    <a
+                      href={pdfPreviewUrl.url}
+                      download={`${lesson.title.replace(/[^a-z0-9-_]+/gi, '_') || 'document'}.pdf`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 hover:bg-white dark:hover:bg-zinc-900 text-neutral-700 dark:text-neutral-200 text-xs font-medium whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Download PDF</span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsContentFullscreen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 hover:bg-white dark:hover:bg-zinc-900 text-neutral-700 dark:text-neutral-200 text-xs font-medium whitespace-nowrap shrink-0"
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    <span>Fullscreen</span>
+                  </button>
+                </div>
               </div>
             )}
             {pdfPreviewUrl && (
@@ -1448,7 +1720,7 @@ export const LearningView: React.FC = () => {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Left: Course Metadata & Modules */}
             <div className="lg:col-span-7 rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-6 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h3 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
                   {editingCourse ? `Editing: ${editingCourse.title}` : 'Create New LMS Course'}
                 </h3>
@@ -1771,6 +2043,11 @@ export const LearningView: React.FC = () => {
                               const next = [...builderForm.modules];
                               next[mIdx].lessons[lIdx].type = e.target.value as LessonType;
                               setBuilderForm({ ...builderForm, modules: next });
+                              setLessonUploadErrors((prev) => {
+                                const copy = { ...prev };
+                                delete copy[les.id];
+                                return copy;
+                              });
                             }}
                             className="rounded border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-xs text-neutral-900 dark:text-neutral-100"
                           >
@@ -1817,32 +2094,113 @@ export const LearningView: React.FC = () => {
                             onError={(msg) => notify(msg, 'error')}
                           />
                         ) : (
-                          <div className="space-y-1">
+                          <div className="space-y-1.5">
                             <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                value={les.content}
-                                onChange={(e) => {
-                                  const next = [...builderForm.modules];
-                                  next[mIdx].lessons[lIdx].content = e.target.value;
-                                  setBuilderForm({ ...builderForm, modules: next });
-                                }}
-                                placeholder={les.type === 'link' ? 'Enter reference URL...' : 'Enter URL or upload file (max 1.5 MB)...'}
-                                className="flex-1 rounded border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1 text-xs text-neutral-900 dark:text-neutral-100"
-                              />
+                              {les.content.startsWith('data:') ? (
+                                <div className="flex-1 flex items-center justify-between gap-2 rounded border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-800 dark:text-emerald-300">
+                                  <span className="font-medium truncate">
+                                    Embedded {les.type === 'pdf' ? 'PDF document' : 'video file'} ready (
+                                    {(estimateDataUrlBytes(les.content) / 1024 / 1024).toFixed(2)} MB)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = [...builderForm.modules];
+                                      next[mIdx].lessons[lIdx].content = '';
+                                      setBuilderForm({ ...builderForm, modules: next });
+                                    }}
+                                    className="text-neutral-500 hover:text-red-600 dark:hover:text-red-400 font-medium shrink-0"
+                                  >
+                                    Clear
+                                  </button>
+                                </div>
+                              ) : (
+                                <input
+                                  type="text"
+                                  value={les.content}
+                                  onChange={(e) => {
+                                    const next = [...builderForm.modules];
+                                    next[mIdx].lessons[lIdx].content = e.target.value;
+                                    setBuilderForm({ ...builderForm, modules: next });
+                                    if (lessonUploadErrors[les.id]) {
+                                      setLessonUploadErrors((prev) => {
+                                        const copy = { ...prev };
+                                        delete copy[les.id];
+                                        return copy;
+                                      });
+                                    }
+                                  }}
+                                  placeholder={
+                                    les.type === 'link'
+                                      ? 'Enter reference URL...'
+                                      : les.type === 'video'
+                                      ? 'Paste YouTube / Vimeo / Loom / Drive / MP4 URL or upload (max 50 MB)...'
+                                      : 'Paste PDF / Google Drive URL or upload (max 50 MB)...'
+                                  }
+                                  className="flex-1 rounded border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1 text-xs text-neutral-900 dark:text-neutral-100"
+                                />
+                              )}
                               {(les.type === 'video' || les.type === 'pdf') && (
-                                <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-neutral-200 dark:border-zinc-800 text-xs cursor-pointer hover:bg-neutral-50 dark:hover:bg-zinc-900 whitespace-nowrap">
-                                  <Upload className="h-3 w-3" />
-                                  <span>Upload</span>
+                                <label
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border border-neutral-200 dark:border-zinc-800 text-xs whitespace-nowrap shrink-0 ${
+                                    uploadingLessonId === les.id
+                                      ? 'opacity-60 cursor-wait bg-neutral-100 dark:bg-zinc-900'
+                                      : 'cursor-pointer hover:bg-neutral-50 dark:hover:bg-zinc-900'
+                                  }`}
+                                >
+                                  <Upload className={`h-3 w-3 ${uploadingLessonId === les.id ? 'animate-pulse' : ''}`} />
+                                  <span>
+                                    {uploadingLessonId === les.id
+                                      ? 'Uploading...'
+                                      : les.content.startsWith('data:') || les.content.includes(`/storage/v1/object/public/${LMS_STORAGE_BUCKET}/`)
+                                      ? 'Replace'
+                                      : 'Upload'}
+                                  </span>
                                   <input
                                     type="file"
-                                    accept={les.type === 'video' ? 'video/*' : 'application/pdf'}
+                                    disabled={uploadingLessonId === les.id}
+                                    accept={
+                                      les.type === 'video'
+                                        ? 'video/mp4,video/webm,video/ogg,video/quicktime,.mp4,.webm,.mov,.m4v,.ogg'
+                                        : 'application/pdf,.pdf'
+                                    }
                                     className="hidden"
                                     onChange={(e) => handleUploadLessonMedia(mIdx, lIdx, e)}
                                   />
                                 </label>
                               )}
                             </div>
+                            {(les.type === 'video' || les.type === 'pdf') && (
+                              <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                                {les.type === 'video'
+                                  ? 'Supports MP4/WebM/MOV uploads up to 50 MB (via Supabase "lms-media" bucket; 5 MB without bucket) or YouTube, Vimeo, Loom, and Google Drive links.'
+                                  : 'Supports PDF uploads up to 50 MB (via Supabase "lms-media" bucket; 5 MB without bucket) or direct / Google Drive PDF links.'}
+                              </p>
+                            )}
+                            {lessonUploadErrors[les.id] && (
+                              <div
+                                role="alert"
+                                className="flex items-start justify-between gap-2 rounded border border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 px-2.5 py-2 text-xs text-red-700 dark:text-red-300 leading-relaxed"
+                              >
+                                <p className="break-words whitespace-normal flex-1">
+                                  {lessonUploadErrors[les.id]}
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLessonUploadErrors((prev) => {
+                                      const copy = { ...prev };
+                                      delete copy[les.id];
+                                      return copy;
+                                    })
+                                  }
+                                  className="text-red-500 hover:text-red-700 dark:hover:text-red-200 shrink-0"
+                                  aria-label="Dismiss upload error"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

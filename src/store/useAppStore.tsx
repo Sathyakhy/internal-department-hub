@@ -4,6 +4,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { DEFAULT_CERT_BG, LEGACY_DEFAULT_CERT_BG, SEED_STATE } from '../data/seedData';
 import {
   Announcement,
+  AnnualAccomplishment,
   AppState,
   AuditLogEntry,
   BrandingSettings,
@@ -15,6 +16,7 @@ import {
   PermissionLevel,
   Position,
   ProductEntity,
+  ProductHolding,
   Project,
   ProjectFilterPreset,
   ProjectUpdate,
@@ -32,7 +34,7 @@ import { hasJoinedOverMonths } from '../utils/tenure';
 
 export type CloudSyncStatus = 'connecting' | 'synced' | 'error' | 'offline';
 
-const MAX_CLOUD_PAYLOAD_BYTES = 5_500_000;
+const MAX_CLOUD_PAYLOAD_BYTES = 12_000_000;
 
 const clone = <T,>(val: T): T => JSON.parse(JSON.stringify(val));
 
@@ -63,6 +65,14 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
   const nextOnboardingItems = incoming.onboardingItems ?? prev.onboardingItems ?? baseSeed.onboardingItems;
   const rawUsers = incoming.users && incoming.users.length > 0 ? incoming.users : prev.users;
   const nextUsers = applyTenuredOnboardingToUsers(rawUsers, nextOnboardingItems);
+  const rawRoles = incoming.roles && incoming.roles.length > 0 ? incoming.roles : prev.roles;
+  const nextRoles = rawRoles.map((r) => ({
+    ...r,
+    permissions: {
+      ...r.permissions,
+      portfolio: r.permissions?.portfolio ?? 'edit',
+    },
+  }));
   const validCurrentUserId = nextUsers.some((u) => u.id === prev.currentUserId)
     ? prev.currentUserId
     : nextUsers[0]?.id ?? prev.currentUserId;
@@ -77,8 +87,11 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
       ...(incoming.branding ?? {}),
       defaultCertificateBg: upgradedCertBg,
     },
+    roles: nextRoles,
     onboardingItems: nextOnboardingItems,
     users: nextUsers,
+    productHoldings: incoming.productHoldings ?? prev.productHoldings ?? [],
+    accomplishments: incoming.accomplishments ?? prev.accomplishments ?? [],
     isAuthenticated: prev.isAuthenticated,
     currentUserId: validCurrentUserId,
   };
@@ -220,6 +233,14 @@ interface AppContextValue {
   toggleLessonCompletion: (userId: string, courseId: string, lessonId: string) => void;
   submitQuizAttempt: (userId: string, courseId: string, answers: number[]) => QuizAttempt;
 
+  // My Portfolio (Product Holdings & Annual Accomplishments)
+  createProductHolding: (holding: Omit<ProductHolding, 'id' | 'updatedAt'>) => ProductHolding;
+  updateProductHolding: (id: string, patch: Partial<ProductHolding>) => void;
+  deleteProductHolding: (id: string) => void;
+  createAccomplishment: (acc: Omit<AnnualAccomplishment, 'id' | 'createdAt' | 'updatedAt'>) => AnnualAccomplishment;
+  updateAccomplishment: (id: string, patch: Partial<AnnualAccomplishment>) => void;
+  deleteAccomplishment: (id: string) => void;
+
   // Bulk Excel Imports
   importPositions: (rows: Record<string, string>[]) => void;
   importStaff: (rows: Record<string, string>[]) => void;
@@ -239,9 +260,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const notify = useCallback((title: string, type: ToastMessage['type'] = 'success') => {
     const id = uid('toast');
     setToasts((prev) => [...prev, { id, title, type }]);
+    const durationMs =
+      type === 'error'
+        ? 9000
+        : type === 'warning'
+        ? 7000
+        : title.length > 75
+        ? 6000
+        : 4000;
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+    }, durationMs);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -281,7 +310,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         pendingSave.current = false;
         setCloudStatus('error');
         if (!options?.silentError) {
-          notify('Save failed: embedded media exceeds 5.5 MB database limit. Use smaller files or external URLs.', 'error');
+          notify(
+            `Save failed: workspace data size (${(payloadJson.length / 1024 / 1024).toFixed(1)} MB) exceeds the ${(MAX_CLOUD_PAYLOAD_BYTES / 1024 / 1024).toFixed(1)} MB cloud database limit. Remove large embedded files or replace them with external URLs.`,
+            'error'
+          );
         }
         return false;
       }
@@ -299,7 +331,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           console.error('Cloud save failed', error);
           setCloudStatus('error');
           if (!options?.silentError) {
-            notify('Failed to save changes to database. Retrying...', 'error');
+            notify(
+              `Failed to save changes to database${error.message ? ` (${error.message})` : ''}. Retrying...`,
+              'error'
+            );
           }
           return false;
         }
@@ -315,7 +350,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.error('Unexpected cloud save error', err);
         setCloudStatus('error');
         if (!options?.silentError) {
-          notify('Network error while saving changes to database.', 'error');
+          const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+          notify(`Network error while saving changes to database${detail}.`, 'error');
         }
         return false;
       } finally {
@@ -352,7 +388,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setCloudStatus('error');
           setIsCloudHydrating(false);
           if (attempt === 1) {
-            notify('Could not reach database on startup. Retrying...', 'error');
+            notify(
+              `Could not reach database on startup${error.message ? ` (${error.message})` : ''}. Retrying...`,
+              'error'
+            );
             retryTimer = setTimeout(() => {
               if (!cancelled && !cloudReady.current) {
                 void hydrate(2);
@@ -1621,10 +1660,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const createTask = useCallback(
     (taskInput: Omit<Task, 'id' | 'updatedAt'>) => {
+      const nowIso = new Date().toISOString();
+      const todayStr = nowIso.slice(0, 10);
       const created: Task = {
         ...taskInput,
         id: uid('tsk'),
-        updatedAt: new Date().toISOString(),
+        completedAt:
+          taskInput.status === 'done'
+            ? taskInput.completedAt || todayStr
+            : null,
+        updatedAt: nowIso,
       };
       setState((prev) => {
         const audit = makeAudit(
@@ -1654,10 +1699,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setState((prev) => {
         const existing = prev.tasks.find((t) => t.id === id);
         if (!existing) return prev;
+        const nowIso = new Date().toISOString();
+        const todayStr = nowIso.slice(0, 10);
+        const nextStatus = patch.status ?? existing.status;
+        const nextCompletedAt =
+          nextStatus === 'done'
+            ? patch.completedAt !== undefined
+              ? patch.completedAt || todayStr
+              : existing.status !== 'done' || !existing.completedAt
+              ? todayStr
+              : existing.completedAt
+            : null;
         const updated: Task = {
           ...existing,
           ...patch,
-          updatedAt: new Date().toISOString(),
+          completedAt: nextCompletedAt,
+          updatedAt: nowIso,
         };
         const audit = makeAudit(
           prev,
@@ -1752,6 +1809,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           title: t.id === id ? `${t.title} (Copy)` : t.title,
           parentId: t.id === id ? root.parentId : idMap.get(t.parentId!) ?? null,
           predecessorIds: t.predecessorIds.map((pid) => idMap.get(pid) ?? pid),
+          completedAt: t.status === 'done' ? t.completedAt ?? now.slice(0, 10) : null,
           updatedAt: now,
         }));
 
@@ -1783,10 +1841,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const targetSet = new Set(taskIds);
       setState((prev) => {
         const now = new Date().toISOString();
+        const todayStr = now.slice(0, 10);
         const beforeSnap = prev.tasks.filter((t) => targetSet.has(t.id)).map((t) => ({ id: t.id, status: t.status, assigneeId: t.assigneeId, archived: t.archived }));
-        const updatedTasks = prev.tasks.map((t) =>
-          targetSet.has(t.id) ? { ...t, ...patch, updatedAt: now } : t
-        );
+        const updatedTasks = prev.tasks.map((t) => {
+          if (!targetSet.has(t.id)) return t;
+          const nextStatus = patch.status ?? t.status;
+          const nextCompletedAt =
+            nextStatus === 'done'
+              ? t.status !== 'done' || !t.completedAt
+                ? todayStr
+                : t.completedAt
+              : null;
+          return { ...t, ...patch, completedAt: nextCompletedAt, updatedAt: now };
+        });
         const afterSnap = updatedTasks.filter((t) => targetSet.has(t.id)).map((t) => ({ id: t.id, status: t.status, assigneeId: t.assigneeId, archived: t.archived }));
         const audit = makeAudit(
           prev,
@@ -2026,6 +2093,188 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return attemptResult;
     },
     [makeAudit]
+  );
+
+  // My Portfolio (Product Holdings & Annual Accomplishments)
+  const createProductHolding = useCallback(
+    (holdingInput: Omit<ProductHolding, 'id' | 'updatedAt'>) => {
+      const created: ProductHolding = {
+        ...holdingInput,
+        id: uid('hold'),
+        updatedAt: new Date().toISOString(),
+      };
+      setState((prev) => {
+        const productName = prev.products.find((p) => p.id === created.productId)?.name ?? 'Product';
+        const ownerName = prev.users.find((u) => u.id === created.userId)?.fullName ?? 'Staff';
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'portfolio',
+          'product_holdings',
+          created.id,
+          `Assigned "${productName}" (${created.role}) to ${ownerName}`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          productHoldings: [created, ...prev.productHoldings],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Product added to portfolio');
+      return created;
+    },
+    [makeAudit, notify]
+  );
+
+  const updateProductHolding = useCallback(
+    (id: string, patch: Partial<ProductHolding>) => {
+      setState((prev) => {
+        const existing = prev.productHoldings.find((h) => h.id === id);
+        if (!existing) return prev;
+        const updated: ProductHolding = {
+          ...existing,
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        };
+        const productName = prev.products.find((p) => p.id === updated.productId)?.name ?? 'Product';
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'portfolio',
+          'product_holdings',
+          id,
+          `Updated product holding "${productName}" (${updated.status})`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          productHoldings: prev.productHoldings.map((h) => (h.id === id ? updated : h)),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Product holding updated');
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteProductHolding = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.productHoldings.find((h) => h.id === id);
+        if (!existing) return prev;
+        const productName = prev.products.find((p) => p.id === existing.productId)?.name ?? 'Product';
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'portfolio',
+          'product_holdings',
+          id,
+          `Removed product holding "${productName}"`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          productHoldings: prev.productHoldings.filter((h) => h.id !== id),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Product holding removed');
+    },
+    [makeAudit, notify]
+  );
+
+  const createAccomplishment = useCallback(
+    (accInput: Omit<AnnualAccomplishment, 'id' | 'createdAt' | 'updatedAt'>) => {
+      const now = new Date().toISOString();
+      const created: AnnualAccomplishment = {
+        ...accInput,
+        id: uid('acc'),
+        createdAt: now,
+        updatedAt: now,
+      };
+      setState((prev) => {
+        const ownerName = prev.users.find((u) => u.id === created.userId)?.fullName ?? 'Staff';
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'portfolio',
+          'annual_accomplishments',
+          created.id,
+          `Logged ${created.year} accomplishment "${created.title}" for ${ownerName}`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          accomplishments: [created, ...prev.accomplishments],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Accomplishment recorded');
+      return created;
+    },
+    [makeAudit, notify]
+  );
+
+  const updateAccomplishment = useCallback(
+    (id: string, patch: Partial<AnnualAccomplishment>) => {
+      setState((prev) => {
+        const existing = prev.accomplishments.find((a) => a.id === id);
+        if (!existing) return prev;
+        const updated: AnnualAccomplishment = {
+          ...existing,
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        };
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'portfolio',
+          'annual_accomplishments',
+          id,
+          `Updated ${updated.year} accomplishment "${updated.title}"`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          accomplishments: prev.accomplishments.map((a) => (a.id === id ? updated : a)),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Accomplishment updated');
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteAccomplishment = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.accomplishments.find((a) => a.id === id);
+        if (!existing) return prev;
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'portfolio',
+          'annual_accomplishments',
+          id,
+          `Deleted ${existing.year} accomplishment "${existing.title}"`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          accomplishments: prev.accomplishments.filter((a) => a.id !== id),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Accomplishment removed');
+    },
+    [makeAudit, notify]
   );
 
   // Bulk Excel Imports
@@ -2487,6 +2736,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 .filter(Boolean)
             : [];
 
+          const normalizedStatus = normalizeStatus(getRowField(row, 'status'));
+          const nowIso = new Date().toISOString();
           pending.push({
             task: {
               id: uid('tsk'),
@@ -2497,13 +2748,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               assigneeId,
               startDate,
               dueDate,
-              status: normalizeStatus(getRowField(row, 'status')),
+              status: normalizedStatus,
               priority,
               predecessorIds: [],
               attachments: [],
               archived: false,
               order: baseOrder + idx + 1,
-              updatedAt: new Date().toISOString(),
+              completedAt: normalizedStatus === 'done' ? nowIso.slice(0, 10) : null,
+              updatedAt: nowIso,
             },
             parentRef,
             predRefs,
@@ -2747,6 +2999,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     enrollInCourse,
     toggleLessonCompletion,
     submitQuizAttempt,
+    createProductHolding,
+    updateProductHolding,
+    deleteProductHolding,
+    createAccomplishment,
+    updateAccomplishment,
+    deleteAccomplishment,
     importPositions,
     importStaff,
     importConfigEntities,

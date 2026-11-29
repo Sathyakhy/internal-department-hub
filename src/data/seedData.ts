@@ -33,6 +33,7 @@ export const SEED_STATE: AppState = {
         onboarding: 'view',
         projects: 'edit',
         tasks: 'edit',
+        portfolio: 'edit',
         learning: 'view',
         staff: 'view',
         positions: 'view',
@@ -54,6 +55,7 @@ export const SEED_STATE: AppState = {
         onboarding: 'edit',
         projects: 'view',
         tasks: 'view',
+        portfolio: 'edit',
         learning: 'edit',
         staff: 'view',
         positions: 'view',
@@ -75,6 +77,7 @@ export const SEED_STATE: AppState = {
         onboarding: 'view',
         projects: 'view',
         tasks: 'edit',
+        portfolio: 'edit',
         learning: 'view',
         staff: 'view',
         positions: 'view',
@@ -96,6 +99,7 @@ export const SEED_STATE: AppState = {
         onboarding: 'edit',
         projects: 'view',
         tasks: 'edit',
+        portfolio: 'edit',
         learning: 'view',
         staff: 'view',
         positions: 'none',
@@ -206,7 +210,7 @@ export const SEED_STATE: AppState = {
     {
       id: 'task-1', order: 1, title: 'Finalize Supabase Cloud Database Integration', status: 'done', dueDate: '2026-11-10',
       archived: false, parentId: null, priority: 'High', projectId: 'proj-1', startDate: '2026-11-02',
-      updatedAt: '2026-11-10T12:00:00.000Z', assigneeId: 'usr-admin', attachments: [],
+      completedAt: '2026-11-10', updatedAt: '2026-11-10T12:00:00.000Z', assigneeId: 'usr-admin', attachments: [],
       description: 'Ensure seamless real-time cloud data storage and robust migration workflows.', predecessorIds: [],
     },
     {
@@ -263,5 +267,7 @@ export const SEED_STATE: AppState = {
     },
   ],
   enrollments: [],
+  productHoldings: [],
+  accomplishments: [],
   auditLogs: [],
 };

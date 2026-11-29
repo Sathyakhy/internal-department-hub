@@ -14,7 +14,12 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { Task, TaskAttachment, TaskPriority, TaskStatus } from '../../types';
-import { getTaskScheduleConflicts, isTaskOverdue, wouldCreateCircularDependency } from '../../utils/rbac';
+import {
+  getTaskCompletionDate,
+  getTaskScheduleConflicts,
+  isTaskOverdue,
+  wouldCreateCircularDependency,
+} from '../../utils/rbac';
 import { PriorityBadge, TaskStatusBadge } from '../common/StatusBadge';
 import { UserAvatar } from '../common/UserAvatar';
 
@@ -126,8 +131,20 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!editable) return;
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    const maxBytes = 5_000_000;
+    if (file.size > maxBytes) {
+      notify(
+        `Attachment "${file.name}" (${(file.size / 1024 / 1024).toFixed(1)} MB) exceeds the 5.0 MB direct upload limit. Please compress the file or share an external link in comments.`,
+        'error'
+      );
+      return;
+    }
     const reader = new FileReader();
+    reader.onerror = () => {
+      notify(`Failed to read attachment "${file.name}". Please ensure the file is accessible and not corrupted.`, 'error');
+    };
     reader.onload = () => {
       const att: TaskAttachment = {
         id: `att-${Date.now().toString(36)}`,
@@ -141,7 +158,6 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
       notify(`Attached "${file.name}"`);
     };
     reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   const handleDeleteAttachment = (attId: string) => {
@@ -351,6 +367,21 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
                 />
               </div>
             </div>
+
+            {task.status === 'done' && (
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-emerald-700 dark:text-emerald-400 mb-1">
+                  Actual Complete Date (KPI &amp; Annual Record)
+                </label>
+                <input
+                  type="date"
+                  disabled={!editable}
+                  value={getTaskCompletionDate(task)}
+                  onChange={(e) => updateTask(task.id, { completedAt: e.target.value })}
+                  className="w-full sm:w-1/2 font-mono-tabular rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/40 dark:bg-emerald-950/30 px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100 disabled:opacity-70"
+                />
+              </div>
+            )}
           </div>
 
           <div className="pt-4 border-t border-neutral-100 dark:border-zinc-800">

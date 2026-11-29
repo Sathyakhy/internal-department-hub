@@ -11,6 +11,7 @@ import { AdminRbacAuditView } from './components/modules/AdminRbacAuditView';
 import { AnnouncementsView } from './components/modules/AnnouncementsView';
 import { DashboardView } from './components/modules/DashboardView';
 import { LearningView } from './components/modules/LearningView';
+import { MyPortfolioView } from './components/modules/MyPortfolioView';
 import { MyTasksView } from './components/modules/MyTasksView';
 import { OnboardingHubView } from './components/modules/OnboardingHubView';
 import { OrgChartView } from './components/modules/OrgChartView';
@@ -90,6 +91,8 @@ const WorkspaceShell: React.FC = () => {
         return <ProjectsView onOpenTaskDrawer={(tid) => setDrawerTaskId(tid)} />;
       case 'tasks':
         return <MyTasksView onOpenTaskDrawer={(tid) => setDrawerTaskId(tid)} />;
+      case 'portfolio':
+        return <MyPortfolioView onOpenTaskDrawer={(tid) => setDrawerTaskId(tid)} />;
       case 'learning':
         return <LearningView />;
       case 'announcements':

@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Search } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { TaskStatus } from '../../types';
-import { isTaskOverdue } from '../../utils/rbac';
+import { getTaskCompletionDate, isTaskOverdue } from '../../utils/rbac';
 import { PriorityBadge, TaskStatusBadge } from '../common/StatusBadge';
 
 interface MyTasksViewProps {
@@ -122,18 +122,37 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({ onOpenTaskDrawer }) =>
                     </td>
                     <td className="py-3 px-4">
                       {editable ? (
-                        <select
-                          value={task.status}
-                          onChange={(e) => updateTask(task.id, { status: e.target.value as TaskStatus })}
-                          className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-2 py-1 text-xs text-neutral-800 dark:text-neutral-200"
-                        >
-                          <option value="todo">To Do</option>
-                          <option value="in progress">In Progress</option>
-                          <option value="done">Done</option>
-                          <option value="blocked">Blocked</option>
-                        </select>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            value={task.status}
+                            onChange={(e) => updateTask(task.id, { status: e.target.value as TaskStatus })}
+                            className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-2 py-1 text-xs text-neutral-800 dark:text-neutral-200"
+                          >
+                            <option value="todo">To Do</option>
+                            <option value="in progress">In Progress</option>
+                            <option value="done">Done</option>
+                            <option value="blocked">Blocked</option>
+                          </select>
+                          {task.status === 'done' && (
+                            <input
+                              type="date"
+                              aria-label={`Actual complete date for ${task.title}`}
+                              title="Actual Complete Date"
+                              value={getTaskCompletionDate(task)}
+                              onChange={(e) => updateTask(task.id, { completedAt: e.target.value })}
+                              className="font-mono-tabular rounded-md border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/50 dark:bg-emerald-950/30 px-2 py-1 text-xs text-emerald-900 dark:text-emerald-200"
+                            />
+                          )}
+                        </div>
                       ) : (
-                        <TaskStatusBadge status={task.status} />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <TaskStatusBadge status={task.status} />
+                          {task.status === 'done' && (
+                            <span className="text-[11px] font-mono-tabular text-neutral-500 dark:text-neutral-400">
+                              {getTaskCompletionDate(task)}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
                   </tr>

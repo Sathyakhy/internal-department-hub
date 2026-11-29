@@ -70,6 +70,36 @@ export const StaffDirectoryView: React.FC = () => {
 
   const editable = canEdit('staff');
 
+  const [customDeptMode, setCustomDeptMode] = useState(false);
+  const [customLocationMode, setCustomLocationMode] = useState(false);
+  const [customHistoryDeptMode, setCustomHistoryDeptMode] = useState(false);
+
+  const existingDepartments = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of state.users) {
+      if (u.department?.trim()) set.add(u.department.trim());
+      for (const h of u.positionHistory ?? []) {
+        if (h.department?.trim()) set.add(h.department.trim());
+      }
+    }
+    for (const c of state.courses) {
+      for (const d of c.assignedDepartments ?? []) {
+        if (d.trim()) set.add(d.trim());
+      }
+    }
+    if (set.size === 0) set.add('General');
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [state.users, state.courses]);
+
+  const existingLocations = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of state.users) {
+      if (u.location?.trim()) set.add(u.location.trim());
+    }
+    if (set.size === 0) set.add('HQ');
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [state.users]);
+
   const rankedPositions = useMemo(
     () => sortPositionsByRank(state.positions),
     [state.positions]
@@ -101,13 +131,16 @@ export const StaffDirectoryView: React.FC = () => {
     setEditingUser(null);
     setHistoryFormOpen(false);
     setEditingHistoryId(null);
+    setCustomDeptMode(false);
+    setCustomLocationMode(false);
+    setCustomHistoryDeptMode(false);
     setForm({
       fullName: '',
       email: '',
       password: 'password123',
       avatarUrl: '',
-      department: 'General',
-      location: 'HQ',
+      department: existingDepartments[0] ?? 'General',
+      location: existingLocations[0] ?? 'HQ',
       phone: '',
       bio: '',
       positionId: rankedPositions[rankedPositions.length - 1]?.id ?? rankedPositions[0]?.id ?? '',
@@ -126,6 +159,9 @@ export const StaffDirectoryView: React.FC = () => {
     setEditingUser(user);
     setHistoryFormOpen(false);
     setEditingHistoryId(null);
+    setCustomDeptMode(false);
+    setCustomLocationMode(false);
+    setCustomHistoryDeptMode(false);
     setForm({
       fullName: user.fullName,
       email: user.email,
@@ -156,10 +192,11 @@ export const StaffDirectoryView: React.FC = () => {
     const targetPosId = preset?.positionId ?? form.positionId;
     const matchedPos = state.positions.find((p) => p.id === targetPosId);
     setEditingHistoryId(null);
+    setCustomHistoryDeptMode(false);
     setHistoryDraft({
       positionId: targetPosId,
       title: matchedPos?.title ?? '',
-      department: form.department || 'General',
+      department: form.department || existingDepartments[0] || 'General',
       changeType: preset?.changeType ?? (form.positionHistory.length === 0 ? 'Initial Role' : 'Promotion'),
       startDate: preset?.startDate ?? new Date().toISOString().slice(0, 10),
       endDate: '',
@@ -172,6 +209,7 @@ export const StaffDirectoryView: React.FC = () => {
 
   const openEditHistoryEntry = (entry: PositionHistoryEntry) => {
     setEditingHistoryId(entry.id);
+    setCustomHistoryDeptMode(false);
     setHistoryDraft({
       positionId: entry.positionId ?? '',
       title: entry.title,
@@ -300,6 +338,8 @@ export const StaffDirectoryView: React.FC = () => {
     }
     const payload = {
       ...form,
+      department: form.department.trim() || existingDepartments[0] || 'General',
+      location: form.location.trim() || existingLocations[0] || 'HQ',
       managerId: form.managerId || null,
       mentorId: form.mentorId || null,
       positionHistory: sortHistoryNewestFirst(finalHistory),
@@ -598,21 +638,119 @@ export const StaffDirectoryView: React.FC = () => {
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Department</label>
-                  <input
-                    type="text"
-                    value={form.department}
-                    onChange={(e) => setForm({ ...form, department: e.target.value })}
-                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-                  />
+                  {customDeptMode ? (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        required
+                        autoFocus
+                        value={form.department}
+                        onChange={(e) => setForm({ ...form, department: e.target.value })}
+                        placeholder="Enter new department..."
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomDeptMode(false);
+                          if (!form.department.trim()) {
+                            setForm({ ...form, department: existingDepartments[0] ?? 'General' });
+                          }
+                        }}
+                        className="px-2.5 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-zinc-900 whitespace-nowrap"
+                      >
+                        Existing
+                      </button>
+                    </div>
+                  ) : (
+                    <select
+                      value={
+                        existingDepartments.includes(form.department)
+                          ? form.department
+                          : form.department || existingDepartments[0] || ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value === '__new__') {
+                          setCustomDeptMode(true);
+                          setForm({ ...form, department: '' });
+                        } else {
+                          setForm({ ...form, department: e.target.value });
+                        }
+                      }}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                    >
+                      {Array.from(
+                        new Set(
+                          form.department && !existingDepartments.includes(form.department)
+                            ? [form.department, ...existingDepartments]
+                            : existingDepartments
+                        )
+                      ).map((dept) => (
+                        <option key={dept} value={dept}>
+                          {dept}
+                        </option>
+                      ))}
+                      <option value="__new__">+ Add new department...</option>
+                    </select>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Location</label>
-                  <input
-                    type="text"
-                    value={form.location}
-                    onChange={(e) => setForm({ ...form, location: e.target.value })}
-                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-                  />
+                  {customLocationMode ? (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        required
+                        autoFocus
+                        value={form.location}
+                        onChange={(e) => setForm({ ...form, location: e.target.value })}
+                        placeholder="Enter new location..."
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomLocationMode(false);
+                          if (!form.location.trim()) {
+                            setForm({ ...form, location: existingLocations[0] ?? 'HQ' });
+                          }
+                        }}
+                        className="px-2.5 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-zinc-900 whitespace-nowrap"
+                      >
+                        Existing
+                      </button>
+                    </div>
+                  ) : (
+                    <select
+                      value={
+                        existingLocations.includes(form.location)
+                          ? form.location
+                          : form.location || existingLocations[0] || ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value === '__new__') {
+                          setCustomLocationMode(true);
+                          setForm({ ...form, location: '' });
+                        } else {
+                          setForm({ ...form, location: e.target.value });
+                        }
+                      }}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                    >
+                      {Array.from(
+                        new Set(
+                          form.location && !existingLocations.includes(form.location)
+                            ? [form.location, ...existingLocations]
+                            : existingLocations
+                        )
+                      ).map((loc) => (
+                        <option key={loc} value={loc}>
+                          {loc}
+                        </option>
+                      ))}
+                      <option value="__new__">+ Add new location...</option>
+                    </select>
+                  )}
                 </div>
                 <div className="sm:col-span-2">
                   <ImageUploadField
@@ -780,14 +918,64 @@ export const StaffDirectoryView: React.FC = () => {
                           <label className="block text-[11px] font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                             Department
                           </label>
-                          <input
-                            type="text"
-                            value={historyDraft.department}
-                            onChange={(e) =>
-                              setHistoryDraft((prev) => ({ ...prev, department: e.target.value }))
-                            }
-                            className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
-                          />
+                          {customHistoryDeptMode ? (
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                autoFocus
+                                value={historyDraft.department}
+                                onChange={(e) =>
+                                  setHistoryDraft((prev) => ({ ...prev, department: e.target.value }))
+                                }
+                                placeholder="New department..."
+                                className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCustomHistoryDeptMode(false);
+                                  if (!historyDraft.department.trim()) {
+                                    setHistoryDraft((prev) => ({
+                                      ...prev,
+                                      department: form.department || existingDepartments[0] || 'General',
+                                    }));
+                                  }
+                                }}
+                                className="px-2 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 text-[11px] text-neutral-600 dark:text-neutral-300 whitespace-nowrap"
+                              >
+                                Existing
+                              </button>
+                            </div>
+                          ) : (
+                            <select
+                              value={
+                                historyDraft.department || existingDepartments[0] || 'General'
+                              }
+                              onChange={(e) => {
+                                if (e.target.value === '__new__') {
+                                  setCustomHistoryDeptMode(true);
+                                  setHistoryDraft((prev) => ({ ...prev, department: '' }));
+                                } else {
+                                  setHistoryDraft((prev) => ({ ...prev, department: e.target.value }));
+                                }
+                              }}
+                              className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                            >
+                              {Array.from(
+                                new Set(
+                                  historyDraft.department &&
+                                    !existingDepartments.includes(historyDraft.department)
+                                    ? [historyDraft.department, ...existingDepartments]
+                                    : existingDepartments
+                                )
+                              ).map((dept) => (
+                                <option key={dept} value={dept}>
+                                  {dept}
+                                </option>
+                              ))}
+                              <option value="__new__">+ Add new department...</option>
+                            </select>
+                          )}
                         </div>
                         <div>
                           <label className="block text-[11px] font-medium text-neutral-600 dark:text-neutral-400 mb-1">
