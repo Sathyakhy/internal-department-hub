@@ -473,11 +473,9 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
       cursorX += child.subtreeWidth + H_GAP;
     }
 
-    // Center Department Head directly over the center-most Tier-2 column when odd,
-    // or midpoint of outer children so symmetrical columns balance cleanly.
-    const firstChildCenter = root.children[0].x + NODE_WIDTH / 2;
-    const lastChildCenter = root.children[root.children.length - 1].x + NODE_WIDTH / 2;
-    root.x = (firstChildCenter + lastChildCenter) / 2 - NODE_WIDTH / 2;
+    // Center root node over its own subtree span so it aligns with the
+    // centered "Department Structure" title regardless of asymmetric child widths.
+    root.x = startX + (root.subtreeWidth - NODE_WIDTH) / 2;
   };
 
   const totalRootsWidth =
@@ -508,6 +506,12 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
   for (const r of rootNodes) {
     assignRootPositions(r, rootCursor);
     rootCursor += r.subtreeWidth + H_GAP;
+  }
+
+  // Keep a single root node strictly aligned on the exact canvas centerline
+  // directly beneath the centered "Department Structure" title.
+  if (rootNodes.length === 1) {
+    rootNodes[0].x = Math.round(canvasWidth / 2 - NODE_WIDTH / 2);
   }
 
   const flatNodes: TreeNode[] = [];
