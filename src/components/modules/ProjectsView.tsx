@@ -1,56 +1,80 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   Bookmark,
+  Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Columns,
+  ClipboardList,
   Copy,
   Download,
+  Edit2,
   FolderKanban,
   GanttChart,
   ListTree,
   MessageSquarePlus,
   Plus,
   Search,
-  Table2,
   Trash2,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import {
+  ExternalContact,
+  ImplementLogStatus,
+  PresalesStage,
   Project,
+  ProjectLogEntry,
   ProjectPM,
   ProjectPMCategory,
   ProjectPriority,
   ProjectStatus,
+  ProjectType,
   ProjectUpdate,
+  SupportChannel,
+  SupportLogStatus,
   Task,
   TaskStatus,
-  TimelineColumnKey,
 } from '../../types';
 import { downloadExcelTemplate } from '../../utils/excel';
 import { downloadCsv, getTaskScheduleConflicts, isTaskOverdue } from '../../utils/rbac';
 import { ExcelImportActions } from '../common/ExcelImportActions';
 import { PriorityBadge, ProjectStatusBadge, TaskStatusBadge } from '../common/StatusBadge';
 import { UserAvatar } from '../common/UserAvatar';
+import { MsProjectPlanner } from './MsProjectPlanner';
 
 interface ProjectsViewProps {
   onOpenTaskDrawer: (taskId: string) => void;
 }
 
-type ProjectSubView = 'list' | 'timeline' | 'gantt' | 'updates';
+type ProjectSubView =
+  | 'ms-project'
+  | 'list'
+  | 'presales-log'
+  | 'implement-log'
+  | 'support-log'
+  | 'updates';
 
-const TIMELINE_COLUMN_OPTIONS: { key: TimelineColumnKey; label: string }[] = [
-  { key: 'status', label: 'Status' },
-  { key: 'priority', label: 'Priority' },
-  { key: 'assignee', label: 'Assignee (PIC)' },
-  { key: 'startDate', label: 'Start Date' },
-  { key: 'dueDate', label: 'Due Date' },
-  { key: 'dependencies', label: 'Predecessors' },
-  { key: 'attachments', label: 'Files' },
-];
+function getTabsForProjectType(type: ProjectType) {
+  if (type === 'Presales') {
+    return [
+      { id: 'list' as ProjectSubView, label: 'To-Do List', Icon: ListTree },
+      { id: 'presales-log' as ProjectSubView, label: 'Presales Log', Icon: ClipboardList },
+      { id: 'updates' as ProjectSubView, label: 'Status Updates', Icon: MessageSquarePlus },
+    ];
+  }
+  if (type === 'Support') {
+    return [{ id: 'support-log' as ProjectSubView, label: 'Support Log', Icon: ClipboardList }];
+  }
+  return [
+    { id: 'ms-project' as ProjectSubView, label: 'MS Project Plan', Icon: GanttChart },
+    { id: 'list' as ProjectSubView, label: 'List Tree', Icon: ListTree },
+    { id: 'implement-log' as ProjectSubView, label: 'Implement Log', Icon: ClipboardList },
+    { id: 'updates' as ProjectSubView, label: 'Status Updates', Icon: MessageSquarePlus },
+  ];
+}
 
 interface FlattenedTask {
   task: Task;
@@ -90,13 +114,16 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     saveProjectAsTemplate,
     createProjectFromTemplate,
     postProjectUpdate,
+    createProjectLog,
+    updateProjectLog,
+    deleteProjectLog,
     saveFilterPreset,
     deleteFilterPreset,
-    updateProjectVisibleColumns,
     createTask,
     updateTask,
     duplicateTask,
     bulkUpdateTasks,
+    updateCustomer,
     importProjects,
     importTasks,
     notify,
@@ -107,10 +134,11 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   const [selectedProjectId, setSelectedProjectId] = useState<string>(
     state.projects.find((p) => !p.isTemplate && !p.archived)?.id ?? state.projects[0]?.id ?? ''
   );
-  const [subView, setSubView] = useState<ProjectSubView>('list');
+  const [subView, setSubView] = useState<ProjectSubView>('ms-project');
 
   // Project Filters & Presets
   const [showTemplatesTab, setShowTemplatesTab] = useState(false);
+  const [typeFilter, setTypeFilter] = useState<ProjectType | 'all'>('all');
   const [priorityFilter, setPriorityFilter] = useState<ProjectPriority | 'all'>('all');
   const [pmQuery, setPmQuery] = useState('');
   const [overdueOnly, setOverdueOnly] = useState(false);
@@ -120,25 +148,60 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   // Project Creation / Template Modals
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
+  const [loadStarterOnCreate, setLoadStarterOnCreate] = useState(true);
   const [templateUseModal, setTemplateUseModal] = useState<Project | null>(null);
   const [templateNewName, setTemplateNewName] = useState('');
 
-  // Task Tree & Timeline Bulk State
+  // Task Tree State
   const [collapsedTaskIds, setCollapsedTaskIds] = useState<Set<string>>(new Set());
-  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
-  const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [quickTaskTitle, setQuickTaskTitle] = useState('');
-  const [bulkStatus, setBulkStatus] = useState<TaskStatus>('in progress');
-  const [bulkAssignee, setBulkAssignee] = useState<string>('');
 
   // Project Updates Form
   const [updateMsg, setUpdateMsg] = useState('');
   const [updateHealth, setUpdateHealth] = useState<ProjectUpdate['healthStatus']>('On Track');
+  const [updateStatusDate, setUpdateStatusDate] = useState(new Date().toISOString().slice(0, 10));
+
+  // Type-Specific Log State (Presales / Implement / Support)
+  const [logSearch, setLogSearch] = useState('');
+  const [logStatusFilter, setLogStatusFilter] = useState<string>('all');
+  const [logModalOpen, setLogModalOpen] = useState(false);
+  const [editingLog, setEditingLog] = useState<ProjectLogEntry | null>(null);
+  const [logForm, setLogForm] = useState({
+    picUserId: currentUser.id,
+    remark: '',
+    contactRole: '',
+    contactPhone: '',
+    contactTelegram: '',
+    // Support
+    issueDate: new Date().toISOString().slice(0, 10),
+    description: '',
+    raisedByContactId: '',
+    raisedByName: '',
+    via: 'Telegram' as SupportChannel,
+    resolvedDate: '',
+    supportStatus: 'Open' as SupportLogStatus,
+    // Presales
+    logDate: new Date().toISOString().slice(0, 10),
+    inquiry: '',
+    customerContactId: '',
+    customerContactName: '',
+    demoDate: '',
+    quotationRef: '',
+    presalesStage: 'Discovery' as PresalesStage,
+    // Implement
+    phase: '',
+    scope: '',
+    targetDate: new Date().toISOString().slice(0, 10),
+    uatDate: '',
+    goLiveDate: '',
+    implementStatus: 'Planned' as ImplementLogStatus,
+  });
 
   // Project Create/Edit Form
   const [pForm, setPForm] = useState({
     name: '',
     description: '',
+    projectType: 'Implement' as ProjectType,
     status: 'Active' as ProjectStatus,
     priority: 'High' as ProjectPriority,
     startDate: new Date().toISOString().slice(0, 10),
@@ -151,6 +214,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   const [pmDraft, setPmDraft] = useState({
     category: 'Internal (eCam)' as ProjectPMCategory,
     userId: state.users[0]?.id ?? '',
+    contactId: '',
     name: '',
     email: '',
   });
@@ -160,6 +224,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     return state.projects
       .filter((p) => (showTemplatesTab ? p.isTemplate : !p.isTemplate))
       .filter((p) => (includeArchived ? true : !p.archived))
+      .filter((p) => (typeFilter === 'all' ? true : (p.projectType ?? 'Implement') === typeFilter))
       .filter((p) => (priorityFilter === 'all' ? true : p.priority === priorityFilter))
       .filter((p) => {
         if (!pq) return true;
@@ -171,7 +236,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         if (!overdueOnly) return true;
         return state.tasks.some((t) => t.projectId === p.id && isTaskOverdue(t));
       });
-  }, [state.projects, state.tasks, showTemplatesTab, includeArchived, priorityFilter, pmQuery, overdueOnly]);
+  }, [state.projects, state.tasks, showTemplatesTab, includeArchived, typeFilter, priorityFilter, pmQuery, overdueOnly]);
 
   const activeProject = useMemo(
     () =>
@@ -180,6 +245,65 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       state.projects[0],
     [state.projects, selectedProjectId, filteredProjects]
   );
+
+  const activeProjectType: ProjectType = activeProject?.projectType ?? 'Implement';
+  const availableTabs = useMemo(
+    () => getTabsForProjectType(activeProjectType),
+    [activeProjectType]
+  );
+  const effectiveSubView: ProjectSubView = availableTabs.some((t) => t.id === subView)
+    ? subView
+    : availableTabs[0].id;
+  const activeLogType: ProjectType =
+    effectiveSubView === 'presales-log'
+      ? 'Presales'
+      : effectiveSubView === 'implement-log'
+      ? 'Implement'
+      : effectiveSubView === 'support-log'
+      ? 'Support'
+      : activeProjectType;
+
+  useEffect(() => {
+    if (!availableTabs.some((t) => t.id === subView)) {
+      setSubView(availableTabs[0].id);
+    }
+  }, [availableTabs, subView]);
+
+  const activeCustomer = useMemo(
+    () => (activeProject ? state.customers.find((c) => c.id === activeProject.customerId) : undefined),
+    [state.customers, activeProject]
+  );
+  const activeCustomerContacts = activeCustomer?.contacts ?? [];
+
+  const projectLogs = useMemo(() => {
+    if (!activeProject) return [];
+    const q = logSearch.trim().toLowerCase();
+    return state.projectLogs
+      .filter((l) => l.projectId === activeProject.id && l.projectType === activeLogType)
+      .filter((l) => {
+        if (logStatusFilter === 'all') return true;
+        if (activeLogType === 'Support') return (l.supportStatus ?? 'Open') === logStatusFilter;
+        if (activeLogType === 'Presales') return (l.presalesStage ?? 'Discovery') === logStatusFilter;
+        return (l.implementStatus ?? 'Planned') === logStatusFilter;
+      })
+      .filter((l) => {
+        if (!q) return true;
+        return [
+          l.description,
+          l.raisedByName,
+          l.via,
+          l.remark,
+          l.inquiry,
+          l.customerContactName,
+          l.quotationRef,
+          l.phase,
+          l.scope,
+          l.picName,
+        ]
+          .filter(Boolean)
+          .some((val) => val!.toLowerCase().includes(q));
+      });
+  }, [state.projectLogs, activeProject, activeLogType, logSearch, logStatusFilter]);
 
   const projectTasks = useMemo(
     () =>
@@ -203,23 +327,21 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     });
   };
 
-  const toggleSelectTask = (taskId: string) => {
-    setSelectedTaskIds((prev) =>
-      prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId]
-    );
-  };
-
   const openCreateProjectModal = () => {
+    const defaultCustomerId = state.customers[0]?.id ?? '';
+    const defaultVendorId = state.vendors[0]?.id ?? '';
     setEditingProject(null);
+    setLoadStarterOnCreate(true);
     setPForm({
       name: '',
       description: '',
+      projectType: 'Implement',
       status: 'Active',
       priority: 'Medium',
       startDate: new Date().toISOString().slice(0, 10),
       dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
-      customerId: state.customers[0]?.id ?? '',
-      vendorId: state.vendors[0]?.id ?? '',
+      customerId: defaultCustomerId,
+      vendorId: defaultVendorId,
       productId: state.products[0]?.id ?? '',
       pms: [
         {
@@ -231,6 +353,13 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         },
       ],
     });
+    setPmDraft({
+      category: 'Internal (eCam)',
+      userId: state.users.find((u) => u.isActive)?.id ?? '',
+      contactId: '',
+      name: '',
+      email: '',
+    });
     setProjectModalOpen(true);
   };
 
@@ -239,6 +368,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     setPForm({
       name: proj.name,
       description: proj.description,
+      projectType: proj.projectType ?? 'Implement',
       status: proj.status,
       priority: proj.priority,
       startDate: proj.startDate,
@@ -248,8 +378,25 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       productId: proj.productId,
       pms: proj.pms,
     });
+    setPmDraft({
+      category: 'Internal (eCam)',
+      userId: state.users.find((u) => u.isActive)?.id ?? '',
+      contactId: '',
+      name: '',
+      email: '',
+    });
     setProjectModalOpen(true);
   };
+
+  const modalExternalContacts = useMemo(() => {
+    if (pmDraft.category === 'Customer Contact') {
+      return state.customers.find((c) => c.id === pForm.customerId)?.contacts ?? [];
+    }
+    if (pmDraft.category === 'Vendor Contact') {
+      return state.vendors.find((v) => v.id === pForm.vendorId)?.contacts ?? [];
+    }
+    return [];
+  }, [pmDraft.category, pForm.customerId, pForm.vendorId, state.customers, state.vendors]);
 
   const handleAddPmToForm = () => {
     if (pmDraft.category === 'Internal (eCam)') {
@@ -263,6 +410,32 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         ],
       }));
     } else {
+      const pickedContact =
+        pmDraft.contactId && pmDraft.contactId !== '__custom__'
+          ? modalExternalContacts.find((c) => c.id === pmDraft.contactId)
+          : undefined;
+
+      if (pickedContact) {
+        setPForm((prev) => ({
+          ...prev,
+          pms: [
+            ...prev.pms,
+            {
+              id: `pm-${Date.now()}`,
+              contactId: pickedContact.id,
+              name: pickedContact.name,
+              email: pickedContact.email ?? '',
+              phone: pickedContact.phone,
+              telegram: pickedContact.telegram,
+              role: pickedContact.role,
+              category: pmDraft.category,
+            },
+          ],
+        }));
+        setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '' }));
+        return;
+      }
+
       if (!pmDraft.name.trim()) return;
       setPForm((prev) => ({
         ...prev,
@@ -276,8 +449,279 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
           },
         ],
       }));
-      setPmDraft({ ...pmDraft, name: '', email: '' });
+      setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '' }));
     }
+  };
+
+  const ensureCustomerStaffContact = (
+    rawName: string,
+    role?: string,
+    phone?: string,
+    telegram?: string
+  ): { id?: string; name: string } => {
+    const trimmedName = rawName.trim();
+    if (!trimmedName) return { name: '' };
+    if (!activeCustomer) return { name: trimmedName };
+
+    const existing = (activeCustomer.contacts ?? []).find(
+      (c) => c.name.trim().toLowerCase() === trimmedName.toLowerCase()
+    );
+    if (existing) {
+      return { id: existing.id, name: existing.name };
+    }
+
+    const createdContact: ExternalContact = {
+      id: `cc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name: trimmedName,
+      role: role?.trim() || undefined,
+      phone: phone?.trim() || undefined,
+      telegram: telegram?.trim() || undefined,
+    };
+    updateCustomer(activeCustomer.id, {
+      contacts: [...(activeCustomer.contacts ?? []), createdContact],
+    });
+    notify(`Added "${createdContact.name}" to ${activeCustomer.name} staff directory`, 'info');
+    return { id: createdContact.id, name: createdContact.name };
+  };
+
+  const openCreateLogModal = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const firstCustomerContact = activeCustomerContacts[0];
+    setEditingLog(null);
+    setLogForm({
+      picUserId: currentUser.id,
+      remark: '',
+      contactRole: '',
+      contactPhone: '',
+      contactTelegram: '',
+      issueDate: today,
+      description: '',
+      raisedByContactId: firstCustomerContact?.id ?? '__custom__',
+      raisedByName: '',
+      via: 'Telegram',
+      resolvedDate: '',
+      supportStatus: 'Open',
+      logDate: today,
+      inquiry: '',
+      customerContactId: firstCustomerContact?.id ?? '__custom__',
+      customerContactName: '',
+      demoDate: '',
+      quotationRef: '',
+      presalesStage: 'Discovery',
+      phase: '',
+      scope: '',
+      targetDate: today,
+      uatDate: '',
+      goLiveDate: '',
+      implementStatus: 'Planned',
+    });
+    setLogModalOpen(true);
+  };
+
+  const openEditLogModal = (entry: ProjectLogEntry) => {
+    const today = new Date().toISOString().slice(0, 10);
+    setEditingLog(entry);
+    setLogForm({
+      picUserId: entry.picUserId ?? currentUser.id,
+      remark: entry.remark ?? '',
+      contactRole: '',
+      contactPhone: '',
+      contactTelegram: '',
+      issueDate: entry.issueDate ?? today,
+      description: entry.description ?? '',
+      raisedByContactId:
+        entry.raisedByContactId && activeCustomerContacts.some((c) => c.id === entry.raisedByContactId)
+          ? entry.raisedByContactId
+          : '__custom__',
+      raisedByName: entry.raisedByName ?? '',
+      via: entry.via ?? 'Telegram',
+      resolvedDate: entry.resolvedDate ?? '',
+      supportStatus: entry.supportStatus ?? 'Open',
+      logDate: entry.logDate ?? today,
+      inquiry: entry.inquiry ?? '',
+      customerContactId:
+        entry.customerContactId && activeCustomerContacts.some((c) => c.id === entry.customerContactId)
+          ? entry.customerContactId
+          : '__custom__',
+      customerContactName: entry.customerContactName ?? '',
+      demoDate: entry.demoDate ?? '',
+      quotationRef: entry.quotationRef ?? '',
+      presalesStage: entry.presalesStage ?? 'Discovery',
+      phase: entry.phase ?? '',
+      scope: entry.scope ?? '',
+      targetDate: entry.targetDate ?? today,
+      uatDate: entry.uatDate ?? '',
+      goLiveDate: entry.goLiveDate ?? '',
+      implementStatus: entry.implementStatus ?? 'Planned',
+    });
+    setLogModalOpen(true);
+  };
+
+  const handleQuickResolveSupport = (
+    entry: ProjectLogEntry,
+    targetStatus: 'Resolved' | 'Closed'
+  ) => {
+    if (!editable) return;
+    const today = new Date().toISOString().slice(0, 10);
+    updateProjectLog(entry.id, {
+      supportStatus: targetStatus,
+      resolvedDate: entry.resolvedDate || today,
+    });
+    notify(
+      targetStatus === 'Closed'
+        ? 'Support case resolved and closed'
+        : 'Support case marked as Resolved'
+    );
+  };
+
+  const handleSaveLogEntry = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editable || !activeProject) return;
+    const picUser = state.users.find((u) => u.id === logForm.picUserId);
+
+    if (activeLogType === 'Support') {
+      if (!logForm.description.trim()) {
+        notify('Please enter an issue description.', 'warning');
+        return;
+      }
+      const existingContact =
+        logForm.raisedByContactId && logForm.raisedByContactId !== '__custom__'
+          ? activeCustomerContacts.find((c) => c.id === logForm.raisedByContactId)
+          : undefined;
+      const resolvedPerson = existingContact
+        ? { id: existingContact.id, name: existingContact.name }
+        : ensureCustomerStaffContact(
+            logForm.raisedByName,
+            logForm.contactRole,
+            logForm.contactPhone,
+            logForm.contactTelegram
+          );
+      const payload = {
+        projectId: activeProject.id,
+        projectType: 'Support' as ProjectType,
+        picUserId: logForm.picUserId,
+        picName: picUser?.fullName ?? '',
+        issueDate: logForm.issueDate,
+        description: logForm.description.trim(),
+        raisedByContactId: resolvedPerson.id,
+        raisedByName: resolvedPerson.name,
+        via: logForm.via,
+        resolvedDate: logForm.resolvedDate,
+        supportStatus: logForm.supportStatus,
+        remark: logForm.remark.trim(),
+      };
+      editingLog ? updateProjectLog(editingLog.id, payload) : createProjectLog(payload);
+    } else if (activeLogType === 'Presales') {
+      if (!logForm.inquiry.trim()) {
+        notify('Please enter the presales inquiry or requirement.', 'warning');
+        return;
+      }
+      const existingContact =
+        logForm.customerContactId && logForm.customerContactId !== '__custom__'
+          ? activeCustomerContacts.find((c) => c.id === logForm.customerContactId)
+          : undefined;
+      const resolvedPerson = existingContact
+        ? { id: existingContact.id, name: existingContact.name }
+        : ensureCustomerStaffContact(
+            logForm.customerContactName,
+            logForm.contactRole,
+            logForm.contactPhone,
+            logForm.contactTelegram
+          );
+      const payload = {
+        projectId: activeProject.id,
+        projectType: 'Presales' as ProjectType,
+        picUserId: logForm.picUserId,
+        picName: picUser?.fullName ?? '',
+        logDate: logForm.logDate,
+        inquiry: logForm.inquiry.trim(),
+        customerContactId: resolvedPerson.id,
+        customerContactName: resolvedPerson.name,
+        via: logForm.via,
+        demoDate: logForm.demoDate,
+        quotationRef: logForm.quotationRef.trim(),
+        presalesStage: logForm.presalesStage,
+        remark: logForm.remark.trim(),
+      };
+      editingLog ? updateProjectLog(editingLog.id, payload) : createProjectLog(payload);
+    } else {
+      if (!logForm.phase.trim()) {
+        notify('Please enter the implementation phase or milestone.', 'warning');
+        return;
+      }
+      const payload = {
+        projectId: activeProject.id,
+        projectType: 'Implement' as ProjectType,
+        picUserId: logForm.picUserId,
+        picName: picUser?.fullName ?? '',
+        phase: logForm.phase.trim(),
+        scope: logForm.scope.trim(),
+        targetDate: logForm.targetDate,
+        uatDate: logForm.uatDate,
+        goLiveDate: logForm.goLiveDate,
+        implementStatus: logForm.implementStatus,
+        remark: logForm.remark.trim(),
+      };
+      editingLog ? updateProjectLog(editingLog.id, payload) : createProjectLog(payload);
+    }
+
+    setLogModalOpen(false);
+  };
+
+  const handleExportProjectLogsCsv = () => {
+    if (!activeProject) return;
+    const slug = activeProject.name.toLowerCase().replace(/\s+/g, '-');
+    if (activeLogType === 'Support') {
+      const rows = projectLogs.map((l) => [
+        l.issueDate ?? '',
+        l.description ?? '',
+        l.raisedByName ?? '',
+        l.via ?? '',
+        state.users.find((u) => u.id === l.picUserId)?.fullName ?? l.picName ?? '',
+        l.supportStatus ?? 'Open',
+        l.resolvedDate ?? '',
+        l.remark ?? '',
+      ]);
+      downloadCsv(
+        `${slug}-support-log.csv`,
+        ['Issue Date', 'Description', 'Raised By (Customer)', 'Via', 'PIC', 'Status', 'Resolved Date', 'Remark'],
+        rows
+      );
+    } else if (activeLogType === 'Presales') {
+      const rows = projectLogs.map((l) => [
+        l.logDate ?? '',
+        l.inquiry ?? '',
+        l.customerContactName ?? '',
+        l.via ?? '',
+        l.demoDate ?? '',
+        l.quotationRef ?? '',
+        l.presalesStage ?? 'Discovery',
+        state.users.find((u) => u.id === l.picUserId)?.fullName ?? l.picName ?? '',
+        l.remark ?? '',
+      ]);
+      downloadCsv(
+        `${slug}-presales-log.csv`,
+        ['Log Date', 'Inquiry / Requirement', 'Customer Contact', 'Via', 'Demo Date', 'Quotation / Ref', 'Stage', 'PIC', 'Remark'],
+        rows
+      );
+    } else {
+      const rows = projectLogs.map((l) => [
+        l.phase ?? '',
+        l.scope ?? '',
+        l.targetDate ?? '',
+        l.uatDate ?? '',
+        l.goLiveDate ?? '',
+        l.implementStatus ?? 'Planned',
+        state.users.find((u) => u.id === l.picUserId)?.fullName ?? l.picName ?? '',
+        l.remark ?? '',
+      ]);
+      downloadCsv(
+        `${slug}-implementation-log.csv`,
+        ['Phase / Milestone', 'Scope / Deliverable', 'Target Date', 'UAT Date', 'Go-Live Date', 'Status', 'PIC', 'Remark'],
+        rows
+      );
+    }
+    notify(`Exported ${activeLogType} log CSV`);
   };
 
   const handleProjectSubmit = (e: React.FormEvent) => {
@@ -286,15 +730,30 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     if (editingProject) {
       updateProject(editingProject.id, pForm);
     } else {
-      const created = createProject({
-        ...pForm,
-        ownerId: currentUser.id,
-        memberIds: [currentUser.id, ...pForm.pms.map((p) => p.userId).filter((x): x is string => Boolean(x))],
-        archived: false,
-        isTemplate: false,
-        visibleColumns: ['status', 'priority', 'assignee', 'startDate', 'dueDate', 'dependencies', 'attachments'],
-      });
+      const created = createProject(
+        {
+          ...pForm,
+          ownerId: currentUser.id,
+          memberIds: [
+            currentUser.id,
+            ...pForm.pms.map((p) => p.userId).filter((x): x is string => Boolean(x)),
+          ],
+          archived: false,
+          isTemplate: false,
+          visibleColumns: [
+            'status',
+            'priority',
+            'assignee',
+            'startDate',
+            'dueDate',
+            'dependencies',
+            'attachments',
+          ],
+        },
+        { loadStarterTemplate: loadStarterOnCreate }
+      );
       setSelectedProjectId(created.id);
+      setSubView(getTabsForProjectType(created.projectType ?? 'Implement')[0].id);
       setShowTemplatesTab(false);
     }
     setProjectModalOpen(false);
@@ -346,41 +805,6 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     notify('Exported project tasks CSV');
   };
 
-  const ganttBounds = useMemo(() => {
-    if (!activeProject) return { minMs: 0, totalDays: 30, startStr: '' };
-    const dates = [
-      activeProject.startDate,
-      activeProject.dueDate,
-      ...projectTasks.map((t) => t.startDate),
-      ...projectTasks.map((t) => t.dueDate),
-    ].filter(Boolean);
-    const timestamps = dates.map((d) => new Date(d).getTime()).filter((n) => !Number.isNaN(n));
-    const minMs = (timestamps.length > 0 ? Math.min(...timestamps) : Date.now()) - 2 * 86400000;
-    const maxMs = (timestamps.length > 0 ? Math.max(...timestamps) : Date.now() + 14 * 86400000) + 4 * 86400000;
-    const totalDays = Math.max(14, Math.ceil((maxMs - minMs) / 86400000));
-    return { minMs, totalDays, startStr: new Date(minMs).toISOString().slice(0, 10) };
-  }, [activeProject, projectTasks]);
-
-  const DAY_WIDTH = 28;
-  const GANTT_ROW_HEIGHT = 44;
-
-  const visibleCols = activeProject?.visibleColumns ?? [
-    'status',
-    'priority',
-    'assignee',
-    'startDate',
-    'dueDate',
-    'dependencies',
-  ];
-
-  const toggleProjectColumn = (col: TimelineColumnKey) => {
-    if (!activeProject) return;
-    const next = visibleCols.includes(col)
-      ? visibleCols.filter((c) => c !== col)
-      : [...visibleCols, col];
-    updateProjectVisibleColumns(activeProject.id, next);
-  };
-
   return (
     <div className="space-y-5">
       {/* Top Project Filter & Preset Bar */}
@@ -412,6 +836,17 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={typeFilter}
+              onChange={(e) => setTypeFilter(e.target.value as ProjectType | 'all')}
+              className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+            >
+              <option value="all">All Types</option>
+              <option value="Presales">Presales</option>
+              <option value="Implement">Implement</option>
+              <option value="Support">Support</option>
+            </select>
+
             <select
               value={priorityFilter}
               onChange={(e) => setPriorityFilter(e.target.value as ProjectPriority | 'all')}
@@ -468,6 +903,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   onDownloadTemplate={() =>
                     downloadExcelTemplate('projects-import-template.xlsx', 'Projects', [
                       { header: 'Name', example: 'Fleet GPS Rollout Phase 1', width: 28 },
+                      { header: 'Project Type', example: 'Implement', width: 14 },
                       { header: 'Status', example: 'Active', width: 14 },
                       { header: 'Priority', example: 'High', width: 12 },
                       { header: 'Start Date', example: new Date().toISOString().slice(0, 10), width: 14 },
@@ -571,7 +1007,9 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               key={proj.id}
               onClick={() => {
                 setSelectedProjectId(proj.id);
-                setSelectedTaskIds([]);
+                setSubView(getTabsForProjectType(proj.projectType ?? 'Implement')[0].id);
+                setLogSearch('');
+                setLogStatusFilter('all');
               }}
               className={`rounded-xl border p-4 cursor-pointer transition-colors ${
                 isSelected
@@ -582,7 +1020,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                    {cust?.name ?? 'Internal'} · {prod?.code ?? 'Core'}
+                    {cust?.name ?? 'Internal'} · {prod?.code ?? 'Core'} · {proj.projectType ?? 'Implement'}
                     {proj.archived && ' · Archived'}
                   </div>
                   <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate mt-0.5">
@@ -660,6 +1098,12 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 </p>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400 pt-1">
                   <span>
+                    Type:{' '}
+                    <strong className="font-medium text-neutral-800 dark:text-neutral-200">
+                      {activeProjectType}
+                    </strong>
+                  </span>
+                  <span>
                     Customer:{' '}
                     <strong className="font-medium text-neutral-800 dark:text-neutral-200">
                       {state.customers.find((c) => c.id === activeProject.customerId)?.name ?? 'N/A'}
@@ -690,7 +1134,11 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                       className="inline-flex items-center gap-1.5 rounded-md border border-neutral-200 dark:border-zinc-800 px-2 py-0.5 text-[11px] text-neutral-700 dark:text-neutral-300"
                     >
                       <span className="text-sky-600 dark:text-sky-400 font-medium">{pm.category}:</span>
-                      <span>{pm.name}</span>
+                      <span>
+                        {pm.name}
+                        {pm.role ? ` (${pm.role})` : ''}
+                        {pm.telegram ? ` · ${pm.telegram}` : pm.phone ? ` · ${pm.phone}` : ''}
+                      </span>
                     </span>
                   ))}
                 </div>
@@ -737,23 +1185,20 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               </div>
             </div>
 
-            {/* Sub-View Tabs */}
+            {/* Sub-View Tabs (Scoped by Project Type) */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-neutral-100 dark:border-zinc-800">
-              <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-zinc-900 rounded-lg">
-                {(
-                  [
-                    { id: 'list', label: 'List Tree', Icon: ListTree },
-                    { id: 'timeline', label: 'Timeline Sheet', Icon: Table2 },
-                    { id: 'gantt', label: 'Gantt & Dependencies', Icon: GanttChart },
-                    { id: 'updates', label: 'Status Updates', Icon: MessageSquarePlus },
-                  ] as const
-                ).map(({ id, label, Icon }) => (
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-neutral-100 dark:bg-zinc-900 rounded-lg">
+                {availableTabs.map(({ id, label, Icon }) => (
                   <button
                     key={id}
                     type="button"
-                    onClick={() => setSubView(id)}
+                    onClick={() => {
+                      setSubView(id);
+                      setLogSearch('');
+                      setLogStatusFilter('all');
+                    }}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                      subView === id
+                      effectiveSubView === id
                         ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-sm'
                         : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
                     }`}
@@ -765,7 +1210,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               </div>
 
               <div className="flex items-center gap-2">
-                {editable && (
+                {editable && activeProjectType !== 'Support' && (
                   <ExcelImportActions
                     compact
                     templateTitle="Download Tasks Excel Template (.xlsx)"
@@ -787,43 +1232,28 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                     onError={(msg) => notify(msg, 'error')}
                   />
                 )}
-
-                {subView === 'timeline' && (
-                  <div className="relative">
-                    <button
-                      type="button"
-                      onClick={() => setColumnsMenuOpen((v) => !v)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-200"
-                    >
-                      <Columns className="h-3.5 w-3.5" />
-                      <span>Columns ({visibleCols.length})</span>
-                    </button>
-                    {columnsMenuOpen && (
-                      <div className="absolute right-0 mt-1 w-48 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shadow-xl p-2 z-30 space-y-1">
-                        {TIMELINE_COLUMN_OPTIONS.map((opt) => (
-                          <label
-                            key={opt.key}
-                            className="flex items-center gap-2 px-2 py-1 text-xs rounded hover:bg-neutral-50 dark:hover:bg-zinc-900 cursor-pointer"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={visibleCols.includes(opt.key)}
-                              onChange={() => toggleProjectColumn(opt.key)}
-                              className="accent-sky-600"
-                            />
-                            <span>{opt.label}</span>
-                          </label>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
             </div>
           </div>
 
-          {/* SUB-VIEW 1: RECURSIVE LIST TREE */}
-          {subView === 'list' && (
+          {/* SUB-VIEW: MICROSOFT PROJECT STYLE SPLIT PLANNER (IMPLEMENT) */}
+          {effectiveSubView === 'ms-project' && (
+            <MsProjectPlanner
+              project={activeProject}
+              tasks={projectTasks}
+              users={state.users}
+              editable={editable}
+              onOpenTaskDrawer={onOpenTaskDrawer}
+              onCreateTask={createTask}
+              onUpdateTask={updateTask}
+              onDuplicateTask={duplicateTask}
+              onBulkUpdateTasks={bulkUpdateTasks}
+              onNotify={notify}
+            />
+          )}
+
+          {/* SUB-VIEW: TO-DO LIST / RECURSIVE LIST TREE */}
+          {effectiveSubView === 'list' && (
             <div className="divide-y divide-neutral-100 dark:divide-zinc-800">
               {flattenedTasks.map(({ task, depth, hasChildren }) => {
                 const assignee = state.users.find((u) => u.id === task.assigneeId);
@@ -942,435 +1372,20 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
             </div>
           )}
 
-          {/* SUB-VIEW 2: SPREADSHEET TIMELINE VIEW */}
-          {subView === 'timeline' && (
-            <div>
-              {editable && selectedTaskIds.length > 0 && (
-                <div className="px-4 py-2.5 bg-sky-50 dark:bg-sky-500/10 border-b border-sky-200 dark:border-sky-500/20 flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <span className="font-semibold text-sky-800 dark:text-sky-300">
-                    {selectedTaskIds.length} task(s) selected
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={bulkStatus}
-                      onChange={(e) => setBulkStatus(e.target.value as TaskStatus)}
-                      className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-xs"
-                    >
-                      <option value="todo">To Do</option>
-                      <option value="in progress">In Progress</option>
-                      <option value="done">Done</option>
-                      <option value="blocked">Blocked</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        bulkUpdateTasks(selectedTaskIds, { status: bulkStatus });
-                        setSelectedTaskIds([]);
-                      }}
-                      className="px-2.5 py-1 rounded-md bg-sky-600 text-white font-medium"
-                    >
-                      Set Status
-                    </button>
-
-                    <select
-                      value={bulkAssignee}
-                      onChange={(e) => setBulkAssignee(e.target.value)}
-                      className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-xs"
-                    >
-                      <option value="">Assign PIC...</option>
-                      {state.users
-                        .filter((u) => u.isActive)
-                        .map((u) => (
-                          <option key={u.id} value={u.id}>
-                            {u.fullName}
-                          </option>
-                        ))}
-                    </select>
-                    <button
-                      type="button"
-                      disabled={!bulkAssignee}
-                      onClick={() => {
-                        bulkUpdateTasks(selectedTaskIds, { assigneeId: bulkAssignee });
-                        setSelectedTaskIds([]);
-                      }}
-                      className="px-2.5 py-1 rounded-md bg-neutral-900 dark:bg-zinc-800 text-white font-medium disabled:opacity-40"
-                    >
-                      Set PIC
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        bulkUpdateTasks(selectedTaskIds, { archived: true });
-                        setSelectedTaskIds([]);
-                      }}
-                      className="px-2.5 py-1 rounded-md border border-red-300 dark:border-red-500/30 text-red-700 dark:text-red-400 font-medium"
-                    >
-                      Archive Selected
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse min-w-[780px]">
-                  <thead>
-                    <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                      <th className="sticky left-0 z-20 bg-neutral-50 dark:bg-black py-3 px-4 min-w-[290px] border-r border-neutral-200 dark:border-zinc-800">
-                        <div className="flex items-center gap-2.5">
-                          {editable && (
-                            <input
-                              type="checkbox"
-                              checked={
-                                flattenedTasks.length > 0 &&
-                                selectedTaskIds.length === flattenedTasks.length
-                              }
-                              onChange={(e) =>
-                                setSelectedTaskIds(
-                                  e.target.checked ? flattenedTasks.map((f) => f.task.id) : []
-                                )
-                              }
-                              className="accent-sky-600"
-                              aria-label="Select all tasks"
-                            />
-                          )}
-                          <span>Task Name (Frozen)</span>
-                        </div>
-                      </th>
-                      {visibleCols.includes('status') && <th className="py-3 px-4">Status</th>}
-                      {visibleCols.includes('priority') && <th className="py-3 px-4">Priority</th>}
-                      {visibleCols.includes('assignee') && <th className="py-3 px-4">PIC</th>}
-                      {visibleCols.includes('startDate') && <th className="py-3 px-4">Start</th>}
-                      {visibleCols.includes('dueDate') && <th className="py-3 px-4">Due</th>}
-                      {visibleCols.includes('dependencies') && <th className="py-3 px-4">Predecessors</th>}
-                      {visibleCols.includes('attachments') && <th className="py-3 px-4">Files</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
-                    {flattenedTasks.map(({ task, depth }) => {
-                      const assignee = state.users.find((u) => u.id === task.assigneeId);
-                      const overdue = isTaskOverdue(task);
-                      const checked = selectedTaskIds.includes(task.id);
-                      return (
-                        <tr
-                          key={task.id}
-                          className={
-                            overdue
-                              ? 'bg-red-50/50 dark:bg-red-500/10'
-                              : 'hover:bg-neutral-50 dark:hover:bg-zinc-900/60'
-                          }
-                        >
-                          <td className="sticky left-0 z-10 bg-white dark:bg-[#0A0A0C] py-2.5 px-4 border-r border-neutral-200 dark:border-zinc-800">
-                            <div
-                              className="flex items-center gap-2.5"
-                              style={{ paddingLeft: `${depth * 18}px` }}
-                            >
-                              {editable && (
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleSelectTask(task.id)}
-                                  className="accent-sky-600 shrink-0"
-                                />
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => onOpenTaskDrawer(task.id)}
-                                className={`font-medium text-left truncate max-w-[230px] hover:text-sky-600 dark:hover:text-sky-400 ${
-                                  overdue ? 'text-red-700 dark:text-red-400' : 'text-neutral-900 dark:text-neutral-100'
-                                }`}
-                              >
-                                {task.title}
-                              </button>
-                            </div>
-                          </td>
-
-                          {visibleCols.includes('status') && (
-                            <td className="py-2.5 px-4">
-                              {editable ? (
-                                <select
-                                  value={task.status}
-                                  onChange={(e) =>
-                                    updateTask(task.id, { status: e.target.value as TaskStatus })
-                                  }
-                                  className="rounded border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-xs"
-                                >
-                                  <option value="todo">To Do</option>
-                                  <option value="in progress">In Progress</option>
-                                  <option value="done">Done</option>
-                                  <option value="blocked">Blocked</option>
-                                </select>
-                              ) : (
-                                <TaskStatusBadge status={task.status} />
-                              )}
-                            </td>
-                          )}
-
-                          {visibleCols.includes('priority') && (
-                            <td className="py-2.5 px-4">
-                              <PriorityBadge priority={task.priority} />
-                            </td>
-                          )}
-
-                          {visibleCols.includes('assignee') && (
-                            <td className="py-2.5 px-4 whitespace-nowrap">
-                              {assignee ? (
-                                <div className="flex items-center gap-1.5">
-                                  <UserAvatar name={assignee.fullName} avatarUrl={assignee.avatarUrl} size="xs" />
-                                  <span>{assignee.fullName}</span>
-                                </div>
-                              ) : (
-                                <span className="text-neutral-400">Unassigned</span>
-                              )}
-                            </td>
-                          )}
-
-                          {visibleCols.includes('startDate') && (
-                            <td className="py-2.5 px-4 font-mono-tabular whitespace-nowrap text-neutral-600 dark:text-neutral-400">
-                              {task.startDate}
-                            </td>
-                          )}
-
-                          {visibleCols.includes('dueDate') && (
-                            <td
-                              className={`py-2.5 px-4 font-mono-tabular whitespace-nowrap ${
-                                overdue ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-neutral-600 dark:text-neutral-400'
-                              }`}
-                            >
-                              {task.dueDate}
-                            </td>
-                          )}
-
-                          {visibleCols.includes('dependencies') && (
-                            <td className="py-2.5 px-4 text-neutral-500">
-                              {task.predecessorIds.length > 0
-                                ? `${task.predecessorIds.length} linked`
-                                : '—'}
-                            </td>
-                          )}
-
-                          {visibleCols.includes('attachments') && (
-                            <td className="py-2.5 px-4 font-mono-tabular text-neutral-500">
-                              {task.attachments.length}
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* SUB-VIEW 3: GANTT VIEW & SVG DEPENDENCY ENGINE */}
-          {subView === 'gantt' && (
-            <div className="overflow-x-auto">
-              <div className="min-w-[900px] flex">
-                {/* Left Task Column */}
-                <div className="w-72 shrink-0 border-r border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C]">
-                  <div className="h-11 px-4 border-b border-neutral-200 dark:border-zinc-800 flex items-center text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                    Task & Schedule Warnings
-                  </div>
-                  {flattenedTasks.map(({ task, depth }) => {
-                    const conflicts = getTaskScheduleConflicts(task, projectTasks);
-                    return (
-                      <div
-                        key={task.id}
-                        style={{ height: GANTT_ROW_HEIGHT, paddingLeft: `${16 + depth * 14}px` }}
-                        className="pr-3 border-b border-neutral-100 dark:border-zinc-800 flex items-center justify-between gap-2"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onOpenTaskDrawer(task.id)}
-                          className="text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:text-sky-600 dark:hover:text-sky-400 truncate text-left"
-                        >
-                          {task.title}
-                        </button>
-                        {conflicts.length > 0 && (
-                          <span
-                            title="Conflict: Starts before predecessor finishes"
-                            className="inline-flex items-center gap-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 rounded px-1.5 py-0.5 shrink-0"
-                          >
-                            <AlertTriangle className="h-3 w-3" />
-                            Conflict
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Right Gantt Grid + Bars + SVG Arrows */}
-                <div
-                  className="relative flex-1 overflow-x-auto"
-                  style={{ minWidth: ganttBounds.totalDays * DAY_WIDTH }}
-                >
-                  {/* Day Header */}
-                  <div
-                    className="h-11 border-b border-neutral-200 dark:border-zinc-800 flex items-center bg-neutral-50 dark:bg-black"
-                    style={{ width: ganttBounds.totalDays * DAY_WIDTH }}
-                  >
-                    {Array.from({ length: ganttBounds.totalDays }).map((_, i) => {
-                      const d = new Date(ganttBounds.minMs + i * 86400000);
-                      const showLabel = i % 3 === 0;
-                      return (
-                        <div
-                          key={i}
-                          style={{ width: DAY_WIDTH }}
-                          className="h-full border-r border-neutral-100 dark:border-zinc-800/70 flex items-center justify-center text-[10px] font-mono-tabular text-neutral-400 shrink-0"
-                        >
-                          {showLabel ? d.toISOString().slice(5, 10) : ''}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Bars & SVG Connectors Container */}
-                  <div
-                    className="relative"
-                    style={{
-                      width: ganttBounds.totalDays * DAY_WIDTH,
-                      height: flattenedTasks.length * GANTT_ROW_HEIGHT,
-                    }}
-                  >
-                    <div className="absolute inset-0 flex pointer-events-none">
-                      {Array.from({ length: ganttBounds.totalDays }).map((_, i) => (
-                        <div
-                          key={i}
-                          style={{ width: DAY_WIDTH }}
-                          className="h-full border-r border-neutral-100 dark:border-zinc-800/50 shrink-0"
-                        />
-                      ))}
-                    </div>
-
-                    {(() => {
-                      const barMap = new Map<
-                        string,
-                        { x: number; w: number; y: number; conflict: boolean }
-                      >();
-
-                      flattenedTasks.forEach(({ task }, rowIndex) => {
-                        const sMs = new Date(task.startDate).getTime();
-                        const eMs = new Date(task.dueDate).getTime();
-                        const startOffsetDays = Math.max(0, (sMs - ganttBounds.minMs) / 86400000);
-                        const durationDays = Math.max(1, (eMs - sMs) / 86400000 + 1);
-                        const x = startOffsetDays * DAY_WIDTH;
-                        const w = durationDays * DAY_WIDTH;
-                        const y = rowIndex * GANTT_ROW_HEIGHT;
-                        const conflict = getTaskScheduleConflicts(task, projectTasks).length > 0;
-                        barMap.set(task.id, { x, w, y, conflict });
-                      });
-
-                      return (
-                        <>
-                          <svg
-                            width={ganttBounds.totalDays * DAY_WIDTH}
-                            height={flattenedTasks.length * GANTT_ROW_HEIGHT}
-                            className="absolute inset-0 pointer-events-none z-10"
-                          >
-                            <defs>
-                              <marker
-                                id="gantt-arrow"
-                                markerWidth="7"
-                                markerHeight="7"
-                                refX="6"
-                                refY="3.5"
-                                orient="auto"
-                              >
-                                <polygon points="0 0, 7 3.5, 0 7" fill="#71717A" />
-                              </marker>
-                              <marker
-                                id="gantt-arrow-conflict"
-                                markerWidth="7"
-                                markerHeight="7"
-                                refX="6"
-                                refY="3.5"
-                                orient="auto"
-                              >
-                                <polygon points="0 0, 7 3.5, 0 7" fill="#D97706" />
-                              </marker>
-                            </defs>
-                            {flattenedTasks.map(({ task }) =>
-                              task.predecessorIds.map((pid) => {
-                                const fromBar = barMap.get(pid);
-                                const toBar = barMap.get(task.id);
-                                if (!fromBar || !toBar) return null;
-                                const predTask = projectTasks.find((t) => t.id === pid);
-                                const isConflict = Boolean(
-                                  predTask && predTask.dueDate && task.startDate < predTask.dueDate
-                                );
-                                const x1 = fromBar.x + fromBar.w;
-                                const y1 = fromBar.y + GANTT_ROW_HEIGHT / 2;
-                                const x2 = toBar.x;
-                                const y2 = toBar.y + GANTT_ROW_HEIGHT / 2;
-                                const cx = (x1 + x2) / 2;
-                                const pathD = `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`;
-                                return (
-                                  <path
-                                    key={`${pid}-${task.id}`}
-                                    d={pathD}
-                                    fill="none"
-                                    stroke={isConflict ? '#D97706' : '#71717A'}
-                                    strokeWidth={1.75}
-                                    strokeDasharray={isConflict ? '4 3' : undefined}
-                                    markerEnd={
-                                      isConflict ? 'url(#gantt-arrow-conflict)' : 'url(#gantt-arrow)'
-                                    }
-                                  />
-                                );
-                              })
-                            )}
-                          </svg>
-
-                          {flattenedTasks.map(({ task }, rowIndex) => {
-                            const geom = barMap.get(task.id)!;
-                            const barColor =
-                              task.status === 'done'
-                                ? 'bg-amber-500 text-black'
-                                : task.status === 'blocked'
-                                  ? 'bg-red-600 text-white'
-                                  : isTaskOverdue(task)
-                                    ? 'bg-red-600 text-white'
-                                    : 'bg-sky-600 text-white';
-
-                            return (
-                              <div
-                                key={task.id}
-                                style={{ top: rowIndex * GANTT_ROW_HEIGHT, height: GANTT_ROW_HEIGHT }}
-                                className="absolute left-0 right-0 border-b border-neutral-100 dark:border-zinc-800/60"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenTaskDrawer(task.id)}
-                                  style={{ left: geom.x, width: Math.max(24, geom.w) }}
-                                  title={`${task.title} (${task.startDate} → ${task.dueDate})`}
-                                  className={`absolute top-2 h-7 rounded-md ${barColor} px-2 text-[11px] font-medium flex items-center justify-between gap-1 shadow-sm hover:brightness-110 z-20 overflow-hidden`}
-                                >
-                                  <span className="truncate">{task.title}</span>
-                                  {geom.conflict && <AlertTriangle className="h-3 w-3 shrink-0" />}
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </>
-                      );
-                    })()}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* SUB-VIEW 4: PROJECT STATUS UPDATES */}
-          {subView === 'updates' && (
+          {/* SUB-VIEW: PROJECT STATUS UPDATES (WITH SELECTABLE MEETING/STATUS DATE + LOGGED AUDIT DATE) */}
+          {effectiveSubView === 'updates' && (
             <div className="p-5 space-y-5">
               {editable && (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (!updateMsg.trim()) return;
-                    postProjectUpdate(activeProject.id, updateMsg.trim(), updateHealth);
+                    postProjectUpdate(
+                      activeProject.id,
+                      updateMsg.trim(),
+                      updateHealth,
+                      updateStatusDate
+                    );
                     setUpdateMsg('');
                   }}
                   className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black p-4 space-y-3"
@@ -1379,26 +1394,41 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                     <span className="text-xs font-semibold text-neutral-700 dark:text-neutral-200">
                       Post Project Status Update
                     </span>
-                    <select
-                      value={updateHealth}
-                      onChange={(e) =>
-                        setUpdateHealth(e.target.value as ProjectUpdate['healthStatus'])
-                      }
-                      className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] px-2.5 py-1 text-xs"
-                    >
-                      <option value="On Track">On Track</option>
-                      <option value="At Risk">At Risk</option>
-                      <option value="Delayed">Delayed</option>
-                    </select>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-400">
+                        <span>Status / Meeting Date:</span>
+                        <input
+                          type="date"
+                          required
+                          value={updateStatusDate}
+                          onChange={(e) => setUpdateStatusDate(e.target.value)}
+                          className="font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] px-2.5 py-1 text-xs text-neutral-900 dark:text-neutral-100"
+                        />
+                      </label>
+                      <select
+                        value={updateHealth}
+                        onChange={(e) =>
+                          setUpdateHealth(e.target.value as ProjectUpdate['healthStatus'])
+                        }
+                        className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] px-2.5 py-1 text-xs text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="On Track">On Track</option>
+                        <option value="At Risk">At Risk</option>
+                        <option value="Delayed">Delayed</option>
+                      </select>
+                    </div>
                   </div>
                   <textarea
                     rows={2}
                     value={updateMsg}
                     onChange={(e) => setUpdateMsg(e.target.value)}
-                    placeholder="Share milestone progress, blockers, or stakeholder notes..."
+                    placeholder="Share milestone progress, meeting notes, blockers, or stakeholder decisions..."
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-3 text-xs text-neutral-900 dark:text-neutral-100"
                   />
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-neutral-400">
+                      System will also record the exact logged date/time automatically.
+                    </span>
                     <button
                       type="submit"
                       disabled={!updateMsg.trim()}
@@ -1413,20 +1443,27 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               <div className="space-y-3">
                 {state.projectUpdates
                   .filter((u) => u.projectId === activeProject.id)
+                  .sort((a, b) => {
+                    const aDate = a.statusDate ?? a.createdAt.slice(0, 10);
+                    const bDate = b.statusDate ?? b.createdAt.slice(0, 10);
+                    return bDate.localeCompare(aDate) || b.createdAt.localeCompare(a.createdAt);
+                  })
                   .map((upd) => {
                     const author = state.users.find((u) => u.id === upd.authorId);
                     const healthCls =
                       upd.healthStatus === 'On Track'
                         ? 'text-sky-700 bg-sky-50 border-sky-200 dark:text-sky-400 dark:bg-sky-500/10 dark:border-sky-500/30'
                         : upd.healthStatus === 'At Risk'
-                          ? 'text-amber-700 bg-amber-50 border-amber-200 dark:text-amber-400 dark:bg-amber-500/10 dark:border-amber-500/30'
-                          : 'text-red-700 bg-red-50 border-red-200 dark:text-red-400 dark:bg-red-500/10 dark:border-red-500/30';
+                        ? 'text-amber-700 bg-amber-50 border-amber-200 dark:text-amber-400 dark:bg-amber-500/10 dark:border-amber-500/30'
+                        : 'text-red-700 bg-red-50 border-red-200 dark:text-red-400 dark:bg-red-500/10 dark:border-red-500/30';
+                    const meetingDate = upd.statusDate ?? upd.createdAt.slice(0, 10);
+                    const loggedDisplay = `${upd.createdAt.slice(0, 10)} ${upd.createdAt.slice(11, 16)}`;
                     return (
                       <div
                         key={upd.id}
                         className="rounded-xl border border-neutral-200 dark:border-zinc-800 p-4 space-y-2"
                       >
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <UserAvatar
                               name={author?.fullName ?? 'Team'}
@@ -1440,16 +1477,440 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                               {upd.healthStatus}
                             </span>
                           </div>
-                          <span className="text-[11px] font-mono-tabular text-neutral-400">
-                            {upd.createdAt.slice(0, 10)}
-                          </span>
+                          <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-neutral-500 dark:text-neutral-400">
+                            <span className="font-semibold text-neutral-800 dark:text-neutral-200">
+                              Status Date: {meetingDate}
+                            </span>
+                            <span>·</span>
+                            <span>Logged: {loggedDisplay}</span>
+                          </div>
                         </div>
-                        <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                        <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed whitespace-pre-line">
                           {upd.message}
                         </p>
                       </div>
                     );
                   })}
+
+                {state.projectUpdates.filter((u) => u.projectId === activeProject.id).length === 0 && (
+                  <div className="p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
+                    No status updates recorded yet.
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* SUB-VIEW: TYPE-SPECIFIC LOG (PRESALES / IMPLEMENT / SUPPORT) */}
+          {(effectiveSubView === 'presales-log' ||
+            effectiveSubView === 'implement-log' ||
+            effectiveSubView === 'support-log') && (
+            <div className="p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
+                    {activeLogType === 'Support'
+                      ? 'Support Issue & Resolution Log'
+                      : activeLogType === 'Presales'
+                      ? 'Presales Inquiry, Demo & Quotation Log'
+                      : 'Implementation Milestone & Go-Live Log'}
+                  </h3>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 font-mono-tabular">
+                    {projectLogs.length} {projectLogs.length === 1 ? 'entry' : 'entries'} · {activeLogType}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={logSearch}
+                      onChange={(e) => setLogSearch(e.target.value)}
+                      placeholder="Search log entries..."
+                      className="pl-8 pr-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black text-xs w-44 text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+
+                  <select
+                    value={logStatusFilter}
+                    onChange={(e) => setLogStatusFilter(e.target.value)}
+                    className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                  >
+                    <option value="all">
+                      {activeLogType === 'Presales' ? 'All Stages' : 'All Statuses'}
+                    </option>
+                    {activeLogType === 'Support' && (
+                      <>
+                        <option value="Open">Open</option>
+                        <option value="In Progress">In Progress</option>
+                        <option value="Resolved">Resolved</option>
+                        <option value="Closed">Closed</option>
+                      </>
+                    )}
+                    {activeLogType === 'Presales' && (
+                      <>
+                        <option value="Discovery">Discovery</option>
+                        <option value="Demo Scheduled">Demo Scheduled</option>
+                        <option value="Proposal Sent">Proposal Sent</option>
+                        <option value="Negotiation">Negotiation</option>
+                        <option value="Won">Won</option>
+                        <option value="Lost">Lost</option>
+                      </>
+                    )}
+                    {activeLogType === 'Implement' && (
+                      <>
+                        <option value="Planned">Planned</option>
+                        <option value="In Progress">In Progress</option>
+                        <option value="UAT">UAT</option>
+                        <option value="Go-Live">Go-Live</option>
+                        <option value="Completed">Completed</option>
+                      </>
+                    )}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={handleExportProjectLogsCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-zinc-900 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Export Log CSV</span>
+                  </button>
+
+                  {editable && (
+                    <button
+                      type="button"
+                      onClick={openCreateLogModal}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium whitespace-nowrap"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>
+                        {activeLogType === 'Support'
+                          ? 'Log Support Issue'
+                          : activeLogType === 'Presales'
+                          ? 'Log Presales Activity'
+                          : 'Log Milestone'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-neutral-200 dark:border-zinc-800 overflow-x-auto">
+                {activeLogType === 'Support' && (
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                        <th className="py-2.5 px-3">Issue Date</th>
+                        <th className="py-2.5 px-3">Description</th>
+                        <th className="py-2.5 px-3">Raised By (Customer)</th>
+                        <th className="py-2.5 px-3">Via</th>
+                        <th className="py-2.5 px-3">PIC</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3">Resolved Date</th>
+                        <th className="py-2.5 px-3">Remark</th>
+                        {editable && <th className="py-2.5 px-3 text-right">Actions</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
+                      {projectLogs.map((entry) => {
+                        const pic = state.users.find((u) => u.id === entry.picUserId);
+                        const contact = activeCustomerContacts.find(
+                          (c) => c.id === entry.raisedByContactId
+                        );
+                        const status = entry.supportStatus ?? 'Open';
+                        const statusCls =
+                          status === 'Resolved' || status === 'Closed'
+                            ? 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/30'
+                            : status === 'In Progress'
+                            ? 'text-sky-700 bg-sky-50 border-sky-200 dark:text-sky-400 dark:bg-sky-500/10 dark:border-sky-500/30'
+                            : 'text-amber-700 bg-amber-50 border-amber-200 dark:text-amber-400 dark:bg-amber-500/10 dark:border-amber-500/30';
+                        return (
+                          <tr key={entry.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60 align-top">
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.issueDate || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-neutral-900 dark:text-neutral-100 min-w-[200px] max-w-[300px] break-words">
+                              {entry.description || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              <div className="font-medium">{entry.raisedByName || contact?.name || '—'}</div>
+                              {(contact?.role || contact?.telegram || contact?.phone) && (
+                                <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                                  {[contact?.role, contact?.telegram || contact?.phone]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.via || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {pic?.fullName ?? entry.picName ?? '—'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${statusCls}`}>
+                                {status}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.resolvedDate || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400 min-w-[140px] max-w-[220px] break-words">
+                              {entry.remark || '—'}
+                            </td>
+                            {editable && (
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  {(status === 'Open' || status === 'In Progress') && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleQuickResolveSupport(entry, 'Resolved')}
+                                        title="Quick Resolve case"
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 text-[11px] font-medium"
+                                      >
+                                        <Check className="h-3 w-3" />
+                                        <span>Resolve</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleQuickResolveSupport(entry, 'Closed')}
+                                        title="Resolve & Close case immediately"
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-neutral-200 dark:border-zinc-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-zinc-800 text-[11px] font-medium"
+                                      >
+                                        <CheckCircle2 className="h-3 w-3" />
+                                        <span>Close</span>
+                                      </button>
+                                    </>
+                                  )}
+                                  {status === 'Resolved' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleQuickResolveSupport(entry, 'Closed')}
+                                      title="Close resolved case"
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 text-[11px] font-medium"
+                                    >
+                                      <CheckCircle2 className="h-3 w-3" />
+                                      <span>Close Case</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditLogModal(entry)}
+                                    className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                                    aria-label="Edit support log entry"
+                                  >
+                                    <Edit2 className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteProjectLog(entry.id)}
+                                    className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                                    aria-label="Delete support log entry"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+
+                {activeLogType === 'Presales' && (
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                        <th className="py-2.5 px-3">Log Date</th>
+                        <th className="py-2.5 px-3">Inquiry / Requirement</th>
+                        <th className="py-2.5 px-3">Customer Contact</th>
+                        <th className="py-2.5 px-3">Via</th>
+                        <th className="py-2.5 px-3">Demo Date</th>
+                        <th className="py-2.5 px-3">Quotation / Ref</th>
+                        <th className="py-2.5 px-3">Stage</th>
+                        <th className="py-2.5 px-3">PIC</th>
+                        <th className="py-2.5 px-3">Remark</th>
+                        {editable && <th className="py-2.5 px-3 text-right">Actions</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
+                      {projectLogs.map((entry) => {
+                        const pic = state.users.find((u) => u.id === entry.picUserId);
+                        const stage = entry.presalesStage ?? 'Discovery';
+                        const stageCls =
+                          stage === 'Won'
+                            ? 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/30'
+                            : stage === 'Lost'
+                            ? 'text-red-700 bg-red-50 border-red-200 dark:text-red-400 dark:bg-red-500/10 dark:border-red-500/30'
+                            : 'text-sky-700 bg-sky-50 border-sky-200 dark:text-sky-400 dark:bg-sky-500/10 dark:border-sky-500/30';
+                        return (
+                          <tr key={entry.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60 align-top">
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.logDate || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-neutral-900 dark:text-neutral-100 min-w-[200px] max-w-[280px] break-words">
+                              {entry.inquiry || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.customerContactName || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.via || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.demoDate || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.quotationRef || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${stageCls}`}>
+                                {stage}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {pic?.fullName ?? entry.picName ?? '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400 min-w-[140px] max-w-[220px] break-words">
+                              {entry.remark || '—'}
+                            </td>
+                            {editable && (
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditLogModal(entry)}
+                                  className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                                  aria-label="Edit presales log entry"
+                                >
+                                  <Edit2 className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteProjectLog(entry.id)}
+                                  className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                                  aria-label="Delete presales log entry"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+
+                {activeLogType === 'Implement' && (
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                        <th className="py-2.5 px-3">Phase / Milestone</th>
+                        <th className="py-2.5 px-3">Scope / Deliverable</th>
+                        <th className="py-2.5 px-3">Target Date</th>
+                        <th className="py-2.5 px-3">UAT Date</th>
+                        <th className="py-2.5 px-3">Go-Live Date</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3">PIC</th>
+                        <th className="py-2.5 px-3">Remark</th>
+                        {editable && <th className="py-2.5 px-3 text-right">Actions</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
+                      {projectLogs.map((entry) => {
+                        const pic = state.users.find((u) => u.id === entry.picUserId);
+                        const status = entry.implementStatus ?? 'Planned';
+                        const statusCls =
+                          status === 'Completed' || status === 'Go-Live'
+                            ? 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/30'
+                            : status === 'UAT'
+                            ? 'text-amber-700 bg-amber-50 border-amber-200 dark:text-amber-400 dark:bg-amber-500/10 dark:border-amber-500/30'
+                            : 'text-sky-700 bg-sky-50 border-sky-200 dark:text-sky-400 dark:bg-sky-500/10 dark:border-sky-500/30';
+                        return (
+                          <tr key={entry.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60 align-top">
+                            <td className="py-2.5 px-3 font-medium text-neutral-900 dark:text-neutral-100 whitespace-nowrap">
+                              {entry.phase || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-neutral-700 dark:text-neutral-300 min-w-[200px] max-w-[280px] break-words">
+                              {entry.scope || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.targetDate || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.uatDate || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {entry.goLiveDate || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${statusCls}`}>
+                                {status}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-neutral-700 dark:text-neutral-300">
+                              {pic?.fullName ?? entry.picName ?? '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-400 min-w-[140px] max-w-[220px] break-words">
+                              {entry.remark || '—'}
+                            </td>
+                            {editable && (
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditLogModal(entry)}
+                                  className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                                  aria-label="Edit implementation log entry"
+                                >
+                                  <Edit2 className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteProjectLog(entry.id)}
+                                  className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                                  aria-label="Delete implementation log entry"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+
+                {projectLogs.length === 0 && (
+                  <div className="py-12 px-4 text-center space-y-3">
+                    <ClipboardList className="h-8 w-8 text-neutral-300 dark:text-zinc-700 mx-auto" />
+                    <div className="text-xs text-neutral-500 dark:text-neutral-400">
+                      No {activeLogType.toLowerCase()} log entries recorded for this project yet.
+                    </div>
+                    {editable && (
+                      <button
+                        type="button"
+                        onClick={openCreateLogModal}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>
+                          {activeLogType === 'Support'
+                            ? 'Log First Support Issue'
+                            : activeLogType === 'Presales'
+                            ? 'Log First Presales Entry'
+                            : 'Log First Implementation Milestone'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1491,7 +1952,19 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 />
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Project Type</label>
+                  <select
+                    value={pForm.projectType}
+                    onChange={(e) => setPForm({ ...pForm, projectType: e.target.value as ProjectType })}
+                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+                  >
+                    <option value="Presales">Presales</option>
+                    <option value="Implement">Implement</option>
+                    <option value="Support">Support</option>
+                  </select>
+                </div>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Status</label>
                   <select
@@ -1543,7 +2016,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Customer</label>
                   <select
                     value={pForm.customerId}
-                    onChange={(e) => setPForm({ ...pForm, customerId: e.target.value })}
+                    onChange={(e) => {
+                      setPForm({ ...pForm, customerId: e.target.value });
+                      setPmDraft((prev) => ({ ...prev, contactId: '' }));
+                    }}
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
                   >
                     <option value="">None (Internal)</option>
@@ -1556,7 +2032,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Vendor</label>
                   <select
                     value={pForm.vendorId}
-                    onChange={(e) => setPForm({ ...pForm, vendorId: e.target.value })}
+                    onChange={(e) => {
+                      setPForm({ ...pForm, vendorId: e.target.value });
+                      setPmDraft((prev) => ({ ...prev, contactId: '' }));
+                    }}
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
                   >
                     <option value="">None</option>
@@ -1610,7 +2089,13 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   <select
                     value={pmDraft.category}
                     onChange={(e) =>
-                      setPmDraft({ ...pmDraft, category: e.target.value as ProjectPMCategory })
+                      setPmDraft({
+                        ...pmDraft,
+                        category: e.target.value as ProjectPMCategory,
+                        contactId: '',
+                        name: '',
+                        email: '',
+                      })
                     }
                     className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
                   >
@@ -1635,20 +2120,43 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                     </select>
                   ) : (
                     <>
-                      <input
-                        type="text"
-                        placeholder="Contact Name"
-                        value={pmDraft.name}
-                        onChange={(e) => setPmDraft({ ...pmDraft, name: e.target.value })}
-                        className="flex-1 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
-                      />
-                      <input
-                        type="email"
-                        placeholder="Contact Email"
-                        value={pmDraft.email}
-                        onChange={(e) => setPmDraft({ ...pmDraft, email: e.target.value })}
-                        className="flex-1 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
-                      />
+                      {modalExternalContacts.length > 0 && (
+                        <select
+                          value={pmDraft.contactId}
+                          onChange={(e) => setPmDraft({ ...pmDraft, contactId: e.target.value })}
+                          className="flex-1 min-w-[180px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="">
+                            Select {pmDraft.category === 'Customer Contact' ? 'Customer' : 'Vendor'} Staff...
+                          </option>
+                          {modalExternalContacts.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                              {c.role ? ` — ${c.role}` : ''}
+                              {c.telegram ? ` (${c.telegram})` : c.phone ? ` (${c.phone})` : ''}
+                            </option>
+                          ))}
+                          <option value="__custom__">+ Enter custom contact manually</option>
+                        </select>
+                      )}
+                      {(modalExternalContacts.length === 0 || pmDraft.contactId === '__custom__') && (
+                        <>
+                          <input
+                            type="text"
+                            placeholder="Contact Name"
+                            value={pmDraft.name}
+                            onChange={(e) => setPmDraft({ ...pmDraft, name: e.target.value })}
+                            className="flex-1 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Email / Telegram (Optional)"
+                            value={pmDraft.email}
+                            onChange={(e) => setPmDraft({ ...pmDraft, email: e.target.value })}
+                            className="flex-1 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                          />
+                        </>
+                      )}
                     </>
                   )}
                   <button
@@ -1660,6 +2168,20 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   </button>
                 </div>
               </div>
+
+              {!editingProject && (
+                <label className="flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-3 py-2.5 text-xs text-neutral-700 dark:text-neutral-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={loadStarterOnCreate}
+                    onChange={(e) => setLoadStarterOnCreate(e.target.checked)}
+                    className="accent-sky-600"
+                  />
+                  <span>
+                    Auto-load starter task structure for <strong>{pForm.projectType}</strong> project
+                  </span>
+                </label>
+              )}
 
               <div className="pt-4 border-t border-neutral-200 dark:border-zinc-800 flex items-center justify-between gap-2">
                 {editingProject ? (
@@ -1729,13 +2251,538 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   const created = createProjectFromTemplate(templateUseModal.id, templateNewName);
                   setTemplateUseModal(null);
                   setShowTemplatesTab(false);
-                  if (created) setSelectedProjectId(created.id);
+                  if (created) {
+                    setSelectedProjectId(created.id);
+                    setSubView(getTabsForProjectType(created.projectType ?? 'Implement')[0].id);
+                  }
                 }}
                 className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
               >
                 Launch Project
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Type-Specific Log Entry Modal */}
+      {logModalOpen && activeProject && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/65" onClick={() => setLogModalOpen(false)} />
+          <div className="relative z-10 w-full max-w-xl rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shadow-2xl max-h-[90vh] flex flex-col">
+            <div className="px-6 py-4 border-b border-neutral-200 dark:border-zinc-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
+                  {editingLog
+                    ? `Edit ${activeLogType} Log Entry`
+                    : `Log ${activeLogType} Entry`}
+                </h3>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                  {activeProject.name} · {activeCustomer?.name ?? 'Internal'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLogModalOpen(false)}
+                className="text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                aria-label="Close log modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveLogEntry} className="p-6 overflow-y-auto space-y-4 text-xs">
+              {activeLogType === 'Support' && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Issue Date
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={logForm.issueDate}
+                        onChange={(e) => setLogForm({ ...logForm, issueDate: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Via Channel
+                      </label>
+                      <select
+                        value={logForm.via}
+                        onChange={(e) => setLogForm({ ...logForm, via: e.target.value as SupportChannel })}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="Telegram">Telegram</option>
+                        <option value="Email">Email</option>
+                        <option value="Phone">Phone</option>
+                        <option value="On-site">On-site</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Status
+                      </label>
+                      <select
+                        value={logForm.supportStatus}
+                        onChange={(e) => {
+                          const nextStatus = e.target.value as SupportLogStatus;
+                          const shouldAutoFillResolved =
+                            (nextStatus === 'Resolved' || nextStatus === 'Closed') &&
+                            !logForm.resolvedDate;
+                          setLogForm({
+                            ...logForm,
+                            supportStatus: nextStatus,
+                            resolvedDate: shouldAutoFillResolved
+                              ? new Date().toISOString().slice(0, 10)
+                              : logForm.resolvedDate,
+                          });
+                        }}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="Open">Open</option>
+                        <option value="In Progress">In Progress</option>
+                        <option value="Resolved">Resolved</option>
+                        <option value="Closed">Closed</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                      Issue Description <span className="text-red-500">*</span>
+                    </label>
+                    <textarea
+                      required
+                      rows={3}
+                      value={logForm.description}
+                      onChange={(e) => setLogForm({ ...logForm, description: e.target.value })}
+                      placeholder="Describe the reported issue, symptom, or customer request..."
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Raised By (Customer)
+                      </label>
+                      {activeCustomerContacts.length > 0 && (
+                        <select
+                          value={logForm.raisedByContactId}
+                          onChange={(e) =>
+                            setLogForm({ ...logForm, raisedByContactId: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                        >
+                          {activeCustomerContacts.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                              {c.role ? ` (${c.role})` : ''}
+                            </option>
+                          ))}
+                          <option value="__custom__">+ Add new / enter manually...</option>
+                        </select>
+                      )}
+                      {(activeCustomerContacts.length === 0 ||
+                        logForm.raisedByContactId === '__custom__') && (
+                        <div className={`${activeCustomerContacts.length > 0 ? 'mt-2' : ''} space-y-2`}>
+                          <input
+                            type="text"
+                            value={logForm.raisedByName}
+                            onChange={(e) => setLogForm({ ...logForm, raisedByName: e.target.value })}
+                            placeholder={
+                              activeCustomer
+                                ? `New contact name (auto-adds to ${activeCustomer.name})`
+                                : 'Customer requester name'
+                            }
+                            className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                          />
+                          {activeCustomer && (
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <input
+                                type="text"
+                                value={logForm.contactRole}
+                                onChange={(e) => setLogForm({ ...logForm, contactRole: e.target.value })}
+                                placeholder="Role (opt.)"
+                                className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-[11px] text-neutral-900 dark:text-neutral-100"
+                              />
+                              <input
+                                type="text"
+                                value={logForm.contactPhone}
+                                onChange={(e) => setLogForm({ ...logForm, contactPhone: e.target.value })}
+                                placeholder="Phone (opt.)"
+                                className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-[11px] text-neutral-900 dark:text-neutral-100"
+                              />
+                              <input
+                                type="text"
+                                value={logForm.contactTelegram}
+                                onChange={(e) => setLogForm({ ...logForm, contactTelegram: e.target.value })}
+                                placeholder="Telegram (opt.)"
+                                className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-[11px] text-neutral-900 dark:text-neutral-100"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        PIC (Support Assignee)
+                      </label>
+                      <select
+                        value={logForm.picUserId}
+                        onChange={(e) => setLogForm({ ...logForm, picUserId: e.target.value })}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        {state.users
+                          .filter((u) => u.isActive)
+                          .map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.fullName}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Resolved Date (Optional)
+                      </label>
+                      <input
+                        type="date"
+                        value={logForm.resolvedDate}
+                        onChange={(e) => setLogForm({ ...logForm, resolvedDate: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Remark
+                      </label>
+                      <input
+                        type="text"
+                        value={logForm.remark}
+                        onChange={(e) => setLogForm({ ...logForm, remark: e.target.value })}
+                        placeholder="Root cause, workaround, or follow-up note"
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {activeLogType === 'Presales' && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Log Date
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={logForm.logDate}
+                        onChange={(e) => setLogForm({ ...logForm, logDate: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Via Channel
+                      </label>
+                      <select
+                        value={logForm.via}
+                        onChange={(e) => setLogForm({ ...logForm, via: e.target.value as SupportChannel })}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="Telegram">Telegram</option>
+                        <option value="Email">Email</option>
+                        <option value="Phone">Phone</option>
+                        <option value="On-site">On-site</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Presales Stage
+                      </label>
+                      <select
+                        value={logForm.presalesStage}
+                        onChange={(e) =>
+                          setLogForm({ ...logForm, presalesStage: e.target.value as PresalesStage })
+                        }
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="Discovery">Discovery</option>
+                        <option value="Demo Scheduled">Demo Scheduled</option>
+                        <option value="Proposal Sent">Proposal Sent</option>
+                        <option value="Negotiation">Negotiation</option>
+                        <option value="Won">Won</option>
+                        <option value="Lost">Lost</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                      Inquiry / Requirement <span className="text-red-500">*</span>
+                    </label>
+                    <textarea
+                      required
+                      rows={3}
+                      value={logForm.inquiry}
+                      onChange={(e) => setLogForm({ ...logForm, inquiry: e.target.value })}
+                      placeholder="Summarize client requirements, pain points, or demo scope..."
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Customer Contact
+                      </label>
+                      {activeCustomerContacts.length > 0 && (
+                        <select
+                          value={logForm.customerContactId}
+                          onChange={(e) =>
+                            setLogForm({ ...logForm, customerContactId: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                        >
+                          {activeCustomerContacts.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                              {c.role ? ` (${c.role})` : ''}
+                            </option>
+                          ))}
+                          <option value="__custom__">+ Add new / enter manually...</option>
+                        </select>
+                      )}
+                      {(activeCustomerContacts.length === 0 ||
+                        logForm.customerContactId === '__custom__') && (
+                        <input
+                          type="text"
+                          value={logForm.customerContactName}
+                          onChange={(e) =>
+                            setLogForm({ ...logForm, customerContactName: e.target.value })
+                          }
+                          placeholder={
+                            activeCustomer
+                              ? `New contact name (auto-adds to ${activeCustomer.name})`
+                              : 'Customer contact name'
+                          }
+                          className={`${activeCustomerContacts.length > 0 ? 'mt-2' : ''} w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100`}
+                        />
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        PIC
+                      </label>
+                      <select
+                        value={logForm.picUserId}
+                        onChange={(e) => setLogForm({ ...logForm, picUserId: e.target.value })}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        {state.users
+                          .filter((u) => u.isActive)
+                          .map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.fullName}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Demo Date (Optional)
+                      </label>
+                      <input
+                        type="date"
+                        value={logForm.demoDate}
+                        onChange={(e) => setLogForm({ ...logForm, demoDate: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Quotation / Ref (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={logForm.quotationRef}
+                        onChange={(e) => setLogForm({ ...logForm, quotationRef: e.target.value })}
+                        placeholder="e.g. QT-2026-041"
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                      Remark
+                    </label>
+                    <input
+                      type="text"
+                      value={logForm.remark}
+                      onChange={(e) => setLogForm({ ...logForm, remark: e.target.value })}
+                      placeholder="Next step, pricing notes, or competitor feedback"
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+                </>
+              )}
+
+              {activeLogType === 'Implement' && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Phase / Milestone <span className="text-red-500">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={logForm.phase}
+                        onChange={(e) => setLogForm({ ...logForm, phase: e.target.value })}
+                        placeholder="e.g. Phase 1: Core Setup & UAT"
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Status
+                      </label>
+                      <select
+                        value={logForm.implementStatus}
+                        onChange={(e) =>
+                          setLogForm({
+                            ...logForm,
+                            implementStatus: e.target.value as ImplementLogStatus,
+                          })
+                        }
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="Planned">Planned</option>
+                        <option value="In Progress">In Progress</option>
+                        <option value="UAT">UAT</option>
+                        <option value="Go-Live">Go-Live</option>
+                        <option value="Completed">Completed</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                      Scope / Deliverable
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={logForm.scope}
+                      onChange={(e) => setLogForm({ ...logForm, scope: e.target.value })}
+                      placeholder="List deliverables, integrations, or sign-off criteria..."
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Target Date
+                      </label>
+                      <input
+                        type="date"
+                        value={logForm.targetDate}
+                        onChange={(e) => setLogForm({ ...logForm, targetDate: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        UAT Date (Optional)
+                      </label>
+                      <input
+                        type="date"
+                        value={logForm.uatDate}
+                        onChange={(e) => setLogForm({ ...logForm, uatDate: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Go-Live Date (Optional)
+                      </label>
+                      <input
+                        type="date"
+                        value={logForm.goLiveDate}
+                        onChange={(e) => setLogForm({ ...logForm, goLiveDate: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        PIC
+                      </label>
+                      <select
+                        value={logForm.picUserId}
+                        onChange={(e) => setLogForm({ ...logForm, picUserId: e.target.value })}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-neutral-900 dark:text-neutral-100"
+                      >
+                        {state.users
+                          .filter((u) => u.isActive)
+                          .map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.fullName}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                        Remark
+                      </label>
+                      <input
+                        type="text"
+                        value={logForm.remark}
+                        onChange={(e) => setLogForm({ ...logForm, remark: e.target.value })}
+                        placeholder="Deployment notes, client sign-off, or risks"
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-neutral-900 dark:text-neutral-100"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-neutral-200 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setLogModalOpen(false)}
+                  className="px-4 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
+                >
+                  {editingLog ? 'Save Changes' : 'Save Entry'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

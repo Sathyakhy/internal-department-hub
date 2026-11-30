@@ -1,5 +1,6 @@
 import { AppState } from '../types';
 import { createPermissions } from '../utils/rbac';
+import { STARTER_TEMPLATE_PROJECTS, STARTER_TEMPLATE_TASKS } from './projectTemplates';
 
 export const LEGACY_DEFAULT_CERT_BG = '/src/assets/images/default_certificate_bg_1795751525641.jpg';
 export const DEFAULT_CERT_BG = '/assets/aistudio/e58773ea-ed64-4b1f-b37d-5e8b3ab628fa-1781836834703-Untitled-1_8bf1ade6.jpg';
@@ -194,33 +195,73 @@ export const SEED_STATE: AppState = {
       createdAt: '2026-11-01T08:00:00.000Z',
     },
   ],
-  customers: [{ id: 'cust-1', name: 'Enterprise Client Corp', industry: 'Technology', contactEmail: 'contact@enterpriseclient.com' }],
-  vendors: [{ id: 'vend-1', name: 'Cloud Infrastructure Provider', specialty: 'Cloud Computing & Hosting', contactEmail: 'support@cloudprovider.com' }],
+  customers: [
+    {
+      id: 'cust-1',
+      name: 'Enterprise Client Corp',
+      industry: 'Technology',
+      contactEmail: 'contact@enterpriseclient.com',
+      contacts: [
+        {
+          id: 'cc-1',
+          name: 'Dara Sok',
+          role: 'IT Operations Lead',
+          phone: '+855 12 345 678',
+          telegram: '@darasok',
+          email: 'dara@enterpriseclient.com',
+          notes: 'Primary escalation contact',
+        },
+      ],
+    },
+  ],
+  vendors: [
+    {
+      id: 'vend-1',
+      name: 'Cloud Infrastructure Provider',
+      specialty: 'Cloud Computing & Hosting',
+      contactEmail: 'support@cloudprovider.com',
+      contacts: [
+        {
+          id: 'vc-1',
+          name: 'Alex Tan',
+          role: 'Partner Solutions Engineer',
+          phone: '+65 9123 4567',
+          telegram: '@alextan_cloud',
+          email: 'alex.tan@cloudprovider.com',
+        },
+      ],
+    },
+  ],
   products: [{ id: 'prod-1', name: 'Department OS Platform', code: 'DOS-v2', description: 'Unified internal department operating system.' }],
   projects: [
     {
-      id: 'proj-1', pms: [], name: 'Core Department OS Modernization', status: 'Active', dueDate: '2026-12-31',
+      id: 'proj-1', projectType: 'Implement', pms: [], name: 'Core Department OS Modernization', status: 'Active', dueDate: '2026-12-31',
       ownerId: 'usr-admin', archived: false, priority: 'High', vendorId: 'vend-1', createdAt: '2026-11-01T00:00:00.000Z',
       memberIds: ['usr-admin', 'usr-mgr', 'usr-eng'], productId: 'prod-1', startDate: '2026-11-01', customerId: 'cust-1',
       isTemplate: false, description: 'Upgrading internal department operations, LMS certification, and automated Excel reporting.',
       visibleColumns: ['status', 'priority', 'assignee', 'startDate', 'dueDate'],
     },
+    ...STARTER_TEMPLATE_PROJECTS,
   ],
   tasks: [
     {
       id: 'task-1', order: 1, title: 'Finalize Supabase Cloud Database Integration', status: 'done', dueDate: '2026-11-10',
       archived: false, parentId: null, priority: 'High', projectId: 'proj-1', startDate: '2026-11-02',
+      durationDays: 9, progress: 100,
       completedAt: '2026-11-10', updatedAt: '2026-11-10T12:00:00.000Z', assigneeId: 'usr-admin', attachments: [],
       description: 'Ensure seamless real-time cloud data storage and robust migration workflows.', predecessorIds: [],
     },
     {
       id: 'task-2', order: 2, title: 'Implement Excel Bulk Import & Certificate PDF Downloads', status: 'in progress', dueDate: '2026-11-28',
       archived: false, parentId: null, priority: 'High', projectId: 'proj-1', startDate: '2026-11-11',
+      durationDays: 18, progress: 50,
       updatedAt: '2026-11-20T10:00:00.000Z', assigneeId: 'usr-eng', attachments: [],
       description: 'Add robust multi-format spreadsheet importers and certificate PDF exports.', predecessorIds: ['task-1'],
     },
+    ...STARTER_TEMPLATE_TASKS,
   ],
   projectUpdates: [],
+  projectLogs: [],
   filterPresets: [],
   courses: [
     {

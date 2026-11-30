@@ -1,6 +1,11 @@
 import { supabase } from '../integrations/supabase/client';
 import type { Json } from '../integrations/supabase/types';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  buildStarterTasksForProject,
+  STARTER_TEMPLATE_PROJECTS,
+  STARTER_TEMPLATE_TASKS,
+} from '../data/projectTemplates';
 import { DEFAULT_CERT_BG, LEGACY_DEFAULT_CERT_BG, SEED_STATE } from '../data/seedData';
 import {
   Announcement,
@@ -19,6 +24,8 @@ import {
   ProductHolding,
   Project,
   ProjectFilterPreset,
+  ProjectLogEntry,
+  ProjectType,
   ProjectUpdate,
   QuizAttempt,
   Role,
@@ -77,6 +84,44 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     ? prev.currentUserId
     : nextUsers[0]?.id ?? prev.currentUserId;
 
+  const nextCustomers = (incoming.customers ?? prev.customers ?? baseSeed.customers).map((c) => ({
+    ...c,
+    contactEmail: c.contactEmail ?? '',
+    contacts: c.contacts ?? [],
+  }));
+  const nextVendors = (incoming.vendors ?? prev.vendors ?? baseSeed.vendors).map((v) => ({
+    ...v,
+    contactEmail: v.contactEmail ?? '',
+    contacts: v.contacts ?? [],
+  }));
+  const nextProjects: Project[] = (incoming.projects ?? prev.projects ?? baseSeed.projects).map((p) => ({
+    ...p,
+    projectType: p.projectType ?? ('Implement' as ProjectType),
+  }));
+  let nextTasks = incoming.tasks ?? prev.tasks ?? baseSeed.tasks;
+
+  for (const starterTpl of STARTER_TEMPLATE_PROJECTS) {
+    const hasTypeTemplate = nextProjects.some(
+      (p) => p.isTemplate && (p.projectType ?? 'Implement') === starterTpl.projectType
+    );
+    if (!hasTypeTemplate) {
+      nextProjects.push(clone(starterTpl));
+      const starterTasksForTpl = STARTER_TEMPLATE_TASKS.filter((t) => t.projectId === starterTpl.id);
+      const existingTaskIds = new Set(nextTasks.map((t) => t.id));
+      nextTasks = [
+        ...nextTasks,
+        ...starterTasksForTpl.filter((t) => !existingTaskIds.has(t.id)).map((t) => clone(t)),
+      ];
+    }
+  }
+
+  const nextProjectUpdates = (incoming.projectUpdates ?? prev.projectUpdates ?? baseSeed.projectUpdates).map(
+    (u) => ({
+      ...u,
+      statusDate: u.statusDate ?? u.createdAt.slice(0, 10),
+    })
+  );
+
   return {
     ...baseSeed,
     ...prev,
@@ -90,6 +135,12 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     roles: nextRoles,
     onboardingItems: nextOnboardingItems,
     users: nextUsers,
+    customers: nextCustomers,
+    vendors: nextVendors,
+    projects: nextProjects,
+    tasks: nextTasks,
+    projectUpdates: nextProjectUpdates,
+    projectLogs: incoming.projectLogs ?? prev.projectLogs ?? [],
     productHoldings: incoming.productHoldings ?? prev.productHoldings ?? [],
     accomplishments: incoming.accomplishments ?? prev.accomplishments ?? [],
     isAuthenticated: prev.isAuthenticated,
@@ -97,33 +148,63 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
   };
 }
 
+function scrubAuditValue(val: unknown): unknown {
+  if (!val) return null;
+  try {
+    const str = JSON.stringify(val, (_k, v) =>
+      typeof v === 'string' && v.startsWith('data:') && v.length > 200 ? '[MEDIA_OMITTED]' : v
+    );
+    if (str.length > 1200) return '[SUMMARY_ONLY]';
+    return JSON.parse(str);
+  } catch {
+    return null;
+  }
+}
+
 function serializeForCloud(s: AppState): Json {
   const { isAuthenticated: _ignoredAuth, currentUserId: _ignoredUser, auditLogs, ...rest } = s;
-  const trimmedAudits = (auditLogs ?? []).slice(0, 40).map((log) => ({
+  const trimmedAudits = (auditLogs ?? []).slice(0, 25).map((log) => ({
     ...log,
-    before: log.before
-      ? JSON.parse(
-          JSON.stringify(log.before, (k, v) =>
-            typeof v === 'string' && v.startsWith('data:') && v.length > 300
-              ? '[TRUNCATED_MEDIA]'
-              : v
-          )
-        )
-      : null,
-    after: log.after
-      ? JSON.parse(
-          JSON.stringify(log.after, (k, v) =>
-            typeof v === 'string' && v.startsWith('data:') && v.length > 300
-              ? '[TRUNCATED_MEDIA]'
-              : v
-          )
-        )
-      : null,
+    before: scrubAuditValue(log.before),
+    after: scrubAuditValue(log.after),
   }));
   return {
     ...rest,
     auditLogs: trimmedAudits,
   } as unknown as Json;
+}
+
+const OFFLOAD_THRESHOLD_BYTES = 120_000;
+
+function dataUrlToUploadBlob(dataUrl: string): { blob: Blob; ext: string; mime: string } | null {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1 || !dataUrl.startsWith('data:')) return null;
+  const header = dataUrl.slice(5, commaIdx);
+  const payload = dataUrl.slice(commaIdx + 1);
+  const mime = header.split(';')[0] || 'application/octet-stream';
+  const isBase64 = header.includes(';base64');
+  const extMap: Record<string, string> = {
+    'application/pdf': 'pdf',
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'video/mp4': 'mp4',
+    'video/webm': 'webm',
+  };
+  const ext = extMap[mime] ?? 'bin';
+  try {
+    if (isBase64) {
+      const binary = atob(payload);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return { blob: new Blob([bytes], { type: mime }), ext, mime };
+    }
+    return { blob: new Blob([decodeURIComponent(payload)], { type: mime }), ext, mime };
+  } catch {
+    return null;
+  }
 }
 
 const SESSION_KEY = 'department_os_session_user';
@@ -209,12 +290,23 @@ interface AppContextValue {
   deleteProduct: (id: string) => void;
 
   // Projects & Tasks
-  createProject: (proj: Omit<Project, 'id' | 'createdAt'>) => Project;
+  createProject: (
+    proj: Omit<Project, 'id' | 'createdAt'>,
+    options?: { loadStarterTemplate?: boolean }
+  ) => Project;
   updateProject: (id: string, patch: Partial<Project>) => void;
   deleteProject: (id: string) => void;
   saveProjectAsTemplate: (projectId: string) => void;
   createProjectFromTemplate: (templateId: string, newName: string) => Project | null;
-  postProjectUpdate: (projectId: string, message: string, healthStatus: ProjectUpdate['healthStatus']) => void;
+  postProjectUpdate: (
+    projectId: string,
+    message: string,
+    healthStatus: ProjectUpdate['healthStatus'],
+    statusDate?: string
+  ) => void;
+  createProjectLog: (entry: Omit<ProjectLogEntry, 'id' | 'createdAt' | 'updatedAt'>) => ProjectLogEntry;
+  updateProjectLog: (id: string, patch: Partial<ProjectLogEntry>) => void;
+  deleteProjectLog: (id: string) => void;
   saveFilterPreset: (preset: Omit<ProjectFilterPreset, 'id'>) => void;
   deleteFilterPreset: (id: string) => void;
   updateProjectVisibleColumns: (projectId: string, columns: TimelineColumnKey[]) => void;
@@ -287,78 +379,285 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   stateRef.current = state;
 
   const cloudReady = useRef(false);
+  const rowExistsInCloudRef = useRef(false);
   const pendingSave = useRef(false);
   const isSavingRef = useRef(false);
+  const queuedSaveRef = useRef(false);
   const lastSavedPayloadRef = useRef<string | null>(null);
   const remoteUpdatedAt = useRef<string | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryCountRef = useRef(0);
+  const failedOffloadKeysRef = useRef<Set<string>>(new Set());
+
+  const offloadOversizedInlineAssets = useCallback(async (snapshot: AppState): Promise<AppState> => {
+    const client = supabase;
+    if (!client) return snapshot;
+
+    const uploadDataUrl = async (dataUrl: string, keyPrefix: string): Promise<string> => {
+      if (!dataUrl || !dataUrl.startsWith('data:') || dataUrl.length < OFFLOAD_THRESHOLD_BYTES) {
+        return dataUrl;
+      }
+      const sig = `${dataUrl.length}:${dataUrl.slice(0, 64)}`;
+      if (failedOffloadKeysRef.current.has(sig)) return dataUrl;
+
+      const parsed = dataUrlToUploadBlob(dataUrl);
+      if (!parsed) return dataUrl;
+      const path = `auto-assets/${keyPrefix}-${Date.now().toString(36)}.${parsed.ext}`;
+      try {
+        const { error } = await client.storage.from('lms-media').upload(path, parsed.blob, {
+          contentType: parsed.mime,
+          upsert: true,
+        });
+        if (error) {
+          failedOffloadKeysRef.current.add(sig);
+          return dataUrl;
+        }
+        const { data } = client.storage.from('lms-media').getPublicUrl(path);
+        return data?.publicUrl || dataUrl;
+      } catch {
+        failedOffloadKeysRef.current.add(sig);
+        return dataUrl;
+      }
+    };
+
+    let changed = false;
+    const nextBranding = { ...snapshot.branding };
+    if (nextBranding.logoUrl?.startsWith('data:') && nextBranding.logoUrl.length >= OFFLOAD_THRESHOLD_BYTES) {
+      const url = await uploadDataUrl(nextBranding.logoUrl, 'logo');
+      if (url !== nextBranding.logoUrl) {
+        nextBranding.logoUrl = url;
+        changed = true;
+      }
+    }
+    if (
+      nextBranding.defaultCertificateBg?.startsWith('data:') &&
+      nextBranding.defaultCertificateBg.length >= OFFLOAD_THRESHOLD_BYTES
+    ) {
+      const url = await uploadDataUrl(nextBranding.defaultCertificateBg, 'cert-bg');
+      if (url !== nextBranding.defaultCertificateBg) {
+        nextBranding.defaultCertificateBg = url;
+        changed = true;
+      }
+    }
+
+    const nextUsers = await Promise.all(
+      snapshot.users.map(async (u) => {
+        if (u.avatarUrl?.startsWith('data:') && u.avatarUrl.length >= OFFLOAD_THRESHOLD_BYTES) {
+          const url = await uploadDataUrl(u.avatarUrl, `avatar-${u.id}`);
+          if (url !== u.avatarUrl) {
+            changed = true;
+            return { ...u, avatarUrl: url };
+          }
+        }
+        return u;
+      })
+    );
+
+    const nextCourses = await Promise.all(
+      snapshot.courses.map(async (c) => {
+        let courseChanged = false;
+        let certOverride = c.certificateBgOverride;
+        if (certOverride?.startsWith('data:') && certOverride.length >= OFFLOAD_THRESHOLD_BYTES) {
+          const url = await uploadDataUrl(certOverride, `crs-cert-${c.id}`);
+          if (url !== certOverride) {
+            certOverride = url;
+            courseChanged = true;
+            changed = true;
+          }
+        }
+        const nextModules = await Promise.all(
+          c.modules.map(async (m) => {
+            let modChanged = false;
+            const nextLessons = await Promise.all(
+              m.lessons.map(async (l) => {
+                if (l.content?.startsWith('data:') && l.content.length >= OFFLOAD_THRESHOLD_BYTES) {
+                  const url = await uploadDataUrl(l.content, `lesson-${l.id}`);
+                  if (url !== l.content) {
+                    modChanged = true;
+                    courseChanged = true;
+                    changed = true;
+                    return { ...l, content: url };
+                  }
+                }
+                return l;
+              })
+            );
+            return modChanged ? { ...m, lessons: nextLessons } : m;
+          })
+        );
+        return courseChanged ? { ...c, certificateBgOverride: certOverride, modules: nextModules } : c;
+      })
+    );
+
+    const nextTasks = await Promise.all(
+      snapshot.tasks.map(async (t) => {
+        if (!t.attachments.some((a) => a.url?.startsWith('data:') && a.url.length >= OFFLOAD_THRESHOLD_BYTES)) {
+          return t;
+        }
+        let taskChanged = false;
+        const nextAttachments = await Promise.all(
+          t.attachments.map(async (att) => {
+            if (att.url?.startsWith('data:') && att.url.length >= OFFLOAD_THRESHOLD_BYTES) {
+              const url = await uploadDataUrl(att.url, `att-${att.id}`);
+              if (url !== att.url) {
+                taskChanged = true;
+                changed = true;
+                return { ...att, url };
+              }
+            }
+            return att;
+          })
+        );
+        return taskChanged ? { ...t, attachments: nextAttachments } : t;
+      })
+    );
+
+    if (!changed) return snapshot;
+    const slimmed: AppState = {
+      ...snapshot,
+      branding: nextBranding,
+      users: nextUsers,
+      courses: nextCourses,
+      tasks: nextTasks,
+    };
+    setState((prev) => ({
+      ...prev,
+      branding: nextBranding,
+      users: nextUsers,
+      courses: nextCourses,
+      tasks: nextTasks,
+    }));
+    return slimmed;
+  }, []);
 
   const persistWorkspaceSnapshot = useCallback(
-    async (snapshot: AppState, options?: { force?: boolean; silentError?: boolean }): Promise<boolean> => {
+    async (
+      snapshot: AppState,
+      options?: { force?: boolean; silentError?: boolean; isRetry?: boolean }
+    ): Promise<boolean> => {
       const client = supabase;
       if (!client) return false;
 
-      const payload = serializeForCloud(snapshot);
-      const payloadJson = JSON.stringify(payload);
-
-      if (!options?.force && payloadJson === lastSavedPayloadRef.current) {
-        pendingSave.current = false;
-        return true;
-      }
-
-      if (payloadJson.length > MAX_CLOUD_PAYLOAD_BYTES) {
-        pendingSave.current = false;
-        setCloudStatus('error');
-        if (!options?.silentError) {
-          notify(
-            `Save failed: workspace data size (${(payloadJson.length / 1024 / 1024).toFixed(1)} MB) exceeds the ${(MAX_CLOUD_PAYLOAD_BYTES / 1024 / 1024).toFixed(1)} MB cloud database limit. Remove large embedded files or replace them with external URLs.`,
-            'error'
-          );
-        }
+      if (isSavingRef.current) {
+        queuedSaveRef.current = true;
         return false;
       }
 
       isSavingRef.current = true;
-      const nowIso = new Date().toISOString();
-      try {
-        const { data: savedRow, error } = await client
-          .from('workspace_state')
-          .upsert({ id: 'main', data: payload, updated_at: nowIso })
-          .select('updated_at')
-          .maybeSingle();
+      queuedSaveRef.current = false;
 
-        if (error) {
-          console.error('Cloud save failed', error);
+      try {
+        const preparedSnapshot = await offloadOversizedInlineAssets(snapshot);
+        const payload = serializeForCloud(preparedSnapshot);
+        const payloadJson = JSON.stringify(payload);
+
+        if (!options?.force && payloadJson === lastSavedPayloadRef.current) {
+          pendingSave.current = false;
+          retryCountRef.current = 0;
+          return true;
+        }
+
+        if (payloadJson.length > MAX_CLOUD_PAYLOAD_BYTES) {
+          pendingSave.current = false;
           setCloudStatus('error');
           if (!options?.silentError) {
             notify(
-              `Failed to save changes to database${error.message ? ` (${error.message})` : ''}. Retrying...`,
+              `Save failed: workspace data size (${(payloadJson.length / 1024 / 1024).toFixed(1)} MB) exceeds the ${(MAX_CLOUD_PAYLOAD_BYTES / 1024 / 1024).toFixed(1)} MB cloud database limit. Remove large embedded files or replace them with external URLs.`,
               'error'
             );
           }
           return false;
         }
 
-        const confirmedAt = savedRow?.updated_at ?? nowIso;
+        const nowIso = new Date().toISOString();
+        let writeError: { message?: string } | null = null;
+
+        if (rowExistsInCloudRef.current) {
+          const { error } = await client
+            .from('workspace_state')
+            .update({ data: payload, updated_at: nowIso })
+            .eq('id', 'main');
+          writeError = error;
+        } else {
+          const { error } = await client
+            .from('workspace_state')
+            .upsert({ id: 'main', data: payload, updated_at: nowIso });
+          writeError = error;
+          if (!error) rowExistsInCloudRef.current = true;
+        }
+
+        if (writeError) {
+          console.error('Cloud save failed', writeError);
+          setCloudStatus('error');
+          const msg = writeError.message ?? '';
+          const isTimeout = msg.toLowerCase().includes('timeout');
+          const attempt = retryCountRef.current;
+
+          if (attempt < 3) {
+            const delayMs = attempt === 0 ? 2500 : attempt === 1 ? 6000 : 12000;
+            retryCountRef.current = attempt + 1;
+            if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              void persistWorkspaceSnapshot(stateRef.current, { isRetry: true });
+            }, delayMs);
+
+            if (!options?.silentError && !options?.isRetry) {
+              const sizeMb = (payloadJson.length / 1024 / 1024).toFixed(2);
+              notify(
+                isTimeout
+                  ? `Database save timed out (${sizeMb} MB payload). Automatically retrying in ${Math.round(delayMs / 1000)}s...`
+                  : `Failed to save changes to database${msg ? ` (${msg})` : ''}. Retrying...`,
+                'warning'
+              );
+            }
+          } else if (!options?.silentError) {
+            const sizeMb = (payloadJson.length / 1024 / 1024).toFixed(2);
+            notify(
+              isTimeout
+                ? `Could not save to database (${sizeMb} MB payload exceeded database timeout after retries). Try removing large inline PDFs/videos or using external links.`
+                : `Failed to save changes to database${msg ? ` (${msg})` : ''}.`,
+              'error'
+            );
+          }
+          return false;
+        }
+
+        const wasRetrying = retryCountRef.current > 0;
+        retryCountRef.current = 0;
+        if (retryTimerRef.current) {
+          clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
         lastSavedPayloadRef.current = payloadJson;
         pendingSave.current = false;
-        remoteUpdatedAt.current = confirmedAt;
-        setLastCloudSyncAt(confirmedAt);
+        remoteUpdatedAt.current = nowIso;
+        setLastCloudSyncAt(nowIso);
         setCloudStatus('synced');
+        if (wasRetrying) {
+          notify('Connection recovered — changes saved to database', 'success');
+        }
         return true;
       } catch (err) {
         console.error('Unexpected cloud save error', err);
         setCloudStatus('error');
-        if (!options?.silentError) {
+        if (!options?.silentError && !options?.isRetry) {
           const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
           notify(`Network error while saving changes to database${detail}.`, 'error');
         }
         return false;
       } finally {
         isSavingRef.current = false;
+        if (queuedSaveRef.current) {
+          queuedSaveRef.current = false;
+          setTimeout(() => {
+            void persistWorkspaceSnapshot(stateRef.current, { silentError: true });
+          }, 150);
+        }
       }
     },
-    [notify]
+    [notify, offloadOversizedInlineAssets]
   );
 
   // Hydrate exclusively from Supabase workspace_state ('main') on initial load
@@ -402,6 +701,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         if (!data || !data.data || Object.keys(data.data as Record<string, unknown>).length === 0) {
+          rowExistsInCloudRef.current = Boolean(data);
           const seeded = restoreSession(clone(SEED_STATE));
           setState(seeded);
           const ok = await persistWorkspaceSnapshot(seeded, { force: true });
@@ -413,6 +713,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return;
         }
 
+        rowExistsInCloudRef.current = true;
         const remoteData = data.data as Partial<AppState>;
         const hydrated = restoreSession(buildHydratedState(stateRef.current, remoteData));
         lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
@@ -439,7 +740,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [notify, persistWorkspaceSnapshot]);
 
-  // Rapid debounced cloud save whenever state mutates after hydration
+  // Debounced cloud save whenever state mutates after hydration
   useEffect(() => {
     const client = supabase;
     if (!client || !cloudReady.current) return;
@@ -455,7 +756,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
       void persistWorkspaceSnapshot(stateRef.current);
-    }, 150);
+    }, 650);
 
     return () => {
       if (saveTimerRef.current) {
@@ -1198,7 +1499,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Project Config Entities
   const createCustomer = useCallback(
     (item: Omit<CustomerEntity, 'id'>) => {
-      const created: CustomerEntity = { ...item, id: uid('cust') };
+      const created: CustomerEntity = {
+        ...item,
+        contactEmail: item.contactEmail ?? '',
+        contacts: item.contacts ?? [],
+        id: uid('cust'),
+      };
       setState((prev) => {
         const audit = makeAudit(
           prev,
@@ -1272,7 +1578,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const createVendor = useCallback(
     (item: Omit<VendorEntity, 'id'>) => {
-      const created: VendorEntity = { ...item, id: uid('vend') };
+      const created: VendorEntity = {
+        ...item,
+        contactEmail: item.contactEmail ?? '',
+        contacts: item.contacts ?? [],
+        id: uid('vend'),
+      };
       setState((prev) => {
         const audit = makeAudit(
           prev,
@@ -1420,12 +1731,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Projects & Tasks
   const createProject = useCallback(
-    (proj: Omit<Project, 'id' | 'createdAt'>) => {
+    (proj: Omit<Project, 'id' | 'createdAt'>, options?: { loadStarterTemplate?: boolean }) => {
       const created: Project = {
         ...proj,
         id: uid('proj'),
         createdAt: new Date().toISOString(),
       };
+      const starterTasks =
+        options?.loadStarterTemplate && !created.isTemplate
+          ? buildStarterTasksForProject(
+              created.id,
+              created.projectType ?? 'Implement',
+              created.startDate,
+              created.dueDate,
+              created.ownerId
+            )
+          : [];
       setState((prev) => {
         const audit = makeAudit(
           prev,
@@ -1433,13 +1754,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           'projects',
           'projects',
           created.id,
-          `Created project "${created.name}"`,
+          `Created project "${created.name}"${starterTasks.length > 0 ? ` with ${starterTasks.length} starter tasks` : ''}`,
           null,
           created
         );
-        return { ...prev, projects: [created, ...prev.projects], auditLogs: [audit, ...prev.auditLogs] };
+        return {
+          ...prev,
+          projects: [created, ...prev.projects],
+          tasks: starterTasks.length > 0 ? [...prev.tasks, ...starterTasks] : prev.tasks,
+          auditLogs: [audit, ...prev.auditLogs],
+        };
       });
-      notify(`Project "${proj.name}" created`);
+      notify(
+        starterTasks.length > 0
+          ? `Project "${proj.name}" created with ${starterTasks.length} starter tasks`
+          : `Project "${proj.name}" created`
+      );
       return created;
     },
     [makeAudit, notify]
@@ -1492,6 +1822,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           projects: prev.projects.filter((p) => p.id !== id),
           tasks: prev.tasks.filter((t) => t.projectId !== id),
           projectUpdates: prev.projectUpdates.filter((u) => u.projectId !== id),
+          projectLogs: prev.projectLogs.filter((l) => l.projectId !== id),
           auditLogs: [audit, ...prev.auditLogs],
         };
       });
@@ -1597,15 +1928,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const postProjectUpdate = useCallback(
-    (projectId: string, message: string, healthStatus: ProjectUpdate['healthStatus']) => {
+    (
+      projectId: string,
+      message: string,
+      healthStatus: ProjectUpdate['healthStatus'],
+      statusDate?: string
+    ) => {
       setState((prev) => {
+        const nowIso = new Date().toISOString();
         const created: ProjectUpdate = {
           id: uid('upd'),
           projectId,
           authorId: prev.currentUserId,
           message,
           healthStatus,
-          createdAt: new Date().toISOString(),
+          statusDate: statusDate || nowIso.slice(0, 10),
+          createdAt: nowIso,
         };
         const audit = makeAudit(
           prev,
@@ -1613,7 +1951,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           'projects',
           'project_updates',
           created.id,
-          `Posted ${healthStatus} update on project`,
+          `Posted ${healthStatus} update (${created.statusDate}) on project`,
           null,
           created
         );
@@ -1624,6 +1962,95 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       });
       notify('Project status update posted');
+    },
+    [makeAudit, notify]
+  );
+
+  const createProjectLog = useCallback(
+    (entry: Omit<ProjectLogEntry, 'id' | 'createdAt' | 'updatedAt'>) => {
+      const now = new Date().toISOString();
+      const created: ProjectLogEntry = {
+        ...entry,
+        id: uid('plog'),
+        createdAt: now,
+        updatedAt: now,
+      };
+      setState((prev) => {
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'projects',
+          'project_logs',
+          created.id,
+          `Added ${created.projectType} log entry`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          projectLogs: [created, ...prev.projectLogs],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify(`${entry.projectType} log entry added`);
+      return created;
+    },
+    [makeAudit, notify]
+  );
+
+  const updateProjectLog = useCallback(
+    (id: string, patch: Partial<ProjectLogEntry>) => {
+      setState((prev) => {
+        const existing = prev.projectLogs.find((l) => l.id === id);
+        if (!existing) return prev;
+        const updated: ProjectLogEntry = {
+          ...existing,
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        };
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'projects',
+          'project_logs',
+          id,
+          `Updated ${updated.projectType} log entry`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          projectLogs: prev.projectLogs.map((l) => (l.id === id ? updated : l)),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Log entry updated');
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteProjectLog = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.projectLogs.find((l) => l.id === id);
+        if (!existing) return prev;
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'projects',
+          'project_logs',
+          id,
+          `Deleted ${existing.projectType} log entry`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          projectLogs: prev.projectLogs.filter((l) => l.id !== id),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Log entry removed', 'info');
     },
     [makeAudit, notify]
   );
@@ -1665,6 +2092,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const created: Task = {
         ...taskInput,
         id: uid('tsk'),
+        progress:
+          taskInput.progress !== undefined
+            ? taskInput.progress
+            : taskInput.status === 'done'
+            ? 100
+            : 0,
         completedAt:
           taskInput.status === 'done'
             ? taskInput.completedAt || todayStr
@@ -1702,6 +2135,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const nowIso = new Date().toISOString();
         const todayStr = nowIso.slice(0, 10);
         const nextStatus = patch.status ?? existing.status;
+        const nextProgress =
+          patch.progress !== undefined
+            ? patch.progress
+            : patch.status === 'done'
+            ? 100
+            : patch.status === 'todo'
+            ? 0
+            : existing.progress;
         const nextCompletedAt =
           nextStatus === 'done'
             ? patch.completedAt !== undefined
@@ -1713,6 +2154,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const updated: Task = {
           ...existing,
           ...patch,
+          progress: nextProgress,
           completedAt: nextCompletedAt,
           updatedAt: nowIso,
         };
@@ -2502,7 +2944,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               id: uid('cust'),
               name,
               industry: getRowField(row, 'industry', 'sector') || 'Enterprise',
-              contactEmail: getRowField(row, 'contactemail', 'email'),
+              contactEmail: getRowField(row, 'contactemail', 'email') || '',
+              contacts: [],
             });
           }
           importedCount = added.length;
@@ -2529,7 +2972,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               id: uid('vend'),
               name,
               specialty: getRowField(row, 'specialty', 'category') || 'Partner',
-              contactEmail: getRowField(row, 'supportemail', 'contactemail', 'email'),
+              contactEmail: getRowField(row, 'supportemail', 'contactemail', 'email') || '',
+              contacts: [],
             });
           }
           importedCount = added.length;
@@ -2598,6 +3042,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (p.code) productByNameOrCode.set(p.code.trim().toLowerCase(), p.id);
         }
 
+        const VALID_TYPES: ProjectType[] = ['Presales', 'Implement', 'Support'];
         const VALID_STATUSES: Project['status'][] = ['Planning', 'Active', 'On Hold', 'Completed'];
         const VALID_PRIORITIES: Project['priority'][] = ['Low', 'Medium', 'High', 'Critical'];
 
@@ -2605,6 +3050,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         for (const row of rows) {
           const name = getRowField(row, 'name', 'projectname', 'title').trim();
           if (!name) continue;
+
+          const rawType = getRowField(row, 'type', 'projecttype').toLowerCase();
+          const projectType = VALID_TYPES.find((t) => t.toLowerCase() === rawType) ?? 'Implement';
 
           const rawStatus = getRowField(row, 'status').toLowerCase();
           const status = VALID_STATUSES.find((s) => s.toLowerCase() === rawStatus) ?? 'Active';
@@ -2625,6 +3073,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             id: uid('proj'),
             name,
             description: getRowField(row, 'description', 'desc'),
+            projectType,
             status,
             priority,
             startDate,
@@ -2985,6 +3434,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveProjectAsTemplate,
     createProjectFromTemplate,
     postProjectUpdate,
+    createProjectLog,
+    updateProjectLog,
+    deleteProjectLog,
     saveFilterPreset,
     deleteFilterPreset,
     updateProjectVisibleColumns,

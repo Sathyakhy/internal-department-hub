@@ -88,11 +88,22 @@ export interface Announcement {
   createdAt: string;
 }
 
+export interface ExternalContact {
+  id: string;
+  name: string;
+  role?: string;
+  phone?: string;
+  telegram?: string;
+  email?: string;
+  notes?: string;
+}
+
 export interface CustomerEntity {
   id: string;
   name: string;
   industry: string;
   contactEmail: string;
+  contacts?: ExternalContact[];
 }
 
 export interface VendorEntity {
@@ -100,6 +111,7 @@ export interface VendorEntity {
   name: string;
   specialty: string;
   contactEmail: string;
+  contacts?: ExternalContact[];
 }
 
 export interface ProductEntity {
@@ -114,9 +126,64 @@ export type ProjectPMCategory = 'Internal (eCam)' | 'Customer Contact' | 'Vendor
 export interface ProjectPM {
   id: string;
   userId?: string;
+  contactId?: string;
   name: string;
   email: string;
+  phone?: string;
+  telegram?: string;
+  role?: string;
   category: ProjectPMCategory;
+}
+
+export type ProjectType = 'Presales' | 'Implement' | 'Support';
+export type SupportChannel = 'Telegram' | 'Email' | 'Phone' | 'On-site';
+export type SupportLogStatus = 'Open' | 'In Progress' | 'Resolved' | 'Closed';
+export type PresalesStage =
+  | 'Discovery'
+  | 'Demo Scheduled'
+  | 'Proposal Sent'
+  | 'Negotiation'
+  | 'Won'
+  | 'Lost';
+export type ImplementLogStatus =
+  | 'Planned'
+  | 'In Progress'
+  | 'UAT'
+  | 'Go-Live'
+  | 'Completed';
+
+export interface ProjectLogEntry {
+  id: string;
+  projectId: string;
+  projectType: ProjectType;
+  picUserId?: string;
+  picName?: string;
+  remark: string;
+  createdAt: string;
+  updatedAt: string;
+  // Support template fields
+  issueDate?: string;
+  description?: string;
+  raisedByContactId?: string;
+  raisedByName?: string;
+  via?: SupportChannel;
+  resolvedDate?: string;
+  supportStatus?: SupportLogStatus;
+  // Presales template fields
+  logDate?: string;
+  inquiry?: string;
+  customerContactId?: string;
+  customerContactName?: string;
+  demoDate?: string;
+  quotationRef?: string;
+  presalesStage?: PresalesStage;
+  // Implement template fields
+  phase?: string;
+  scope?: string;
+  targetDate?: string;
+  uatDate?: string;
+  goLiveDate?: string;
+  implementStatus?: ImplementLogStatus;
 }
 
 export type ProjectStatus = 'Planning' | 'Active' | 'On Hold' | 'Completed';
@@ -135,6 +202,7 @@ export interface Project {
   id: string;
   name: string;
   description: string;
+  projectType?: ProjectType;
   status: ProjectStatus;
   priority: ProjectPriority;
   startDate: string;
@@ -172,6 +240,9 @@ export interface Task {
   assigneeId: string | null;
   startDate: string;
   dueDate: string;
+  durationDays?: number;
+  progress?: number; // 0 - 100
+  isMilestone?: boolean;
   status: TaskStatus;
   priority: TaskPriority;
   predecessorIds: string[];
@@ -188,7 +259,8 @@ export interface ProjectUpdate {
   authorId: string;
   message: string;
   healthStatus: 'On Track' | 'At Risk' | 'Delayed';
-  createdAt: string;
+  statusDate?: string; // YYYY-MM-DD meeting / status date
+  createdAt: string; // Immutable logged timestamp
 }
 
 export interface ProjectFilterPreset {
@@ -348,6 +420,7 @@ export interface AppState {
   projects: Project[];
   tasks: Task[];
   projectUpdates: ProjectUpdate[];
+  projectLogs: ProjectLogEntry[];
   filterPresets: ProjectFilterPreset[];
   courses: Course[];
   enrollments: Enrollment[];
