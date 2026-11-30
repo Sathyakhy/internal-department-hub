@@ -33,6 +33,7 @@ import {
   TimelineColumnKey,
   ToastMessage,
   User,
+  VacantRole,
   VendorEntity,
 } from '../types';
 import { getRowField, parseBooleanCell } from '../utils/excel';
@@ -136,6 +137,7 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     roles: nextRoles,
     onboardingItems: nextOnboardingItems,
     users: nextUsers,
+    vacantRoles: incoming.vacantRoles ?? prev.vacantRoles ?? baseSeed.vacantRoles ?? [],
     customers: nextCustomers,
     vendors: nextVendors,
     projects: nextProjects,
@@ -155,7 +157,7 @@ function scrubAuditValue(val: unknown): unknown {
     const str = JSON.stringify(val, (_k, v) =>
       typeof v === 'string' && v.startsWith('data:') && v.length > 200 ? '[MEDIA_OMITTED]' : v
     );
-    if (str.length > 600) return '[SUMMARY_ONLY]';
+    if (str.length > 400) return '[SUMMARY_ONLY]';
     return JSON.parse(str);
   } catch {
     return null;
@@ -164,7 +166,7 @@ function scrubAuditValue(val: unknown): unknown {
 
 function serializeForCloud(s: AppState): Json {
   const { isAuthenticated: _ignoredAuth, currentUserId: _ignoredUser, auditLogs, ...rest } = s;
-  const trimmedAudits = (auditLogs ?? []).slice(0, 15).map((log) => ({
+  const trimmedAudits = (auditLogs ?? []).slice(0, 8).map((log) => ({
     ...log,
     before: scrubAuditValue(log.before),
     after: scrubAuditValue(log.after),
@@ -203,6 +205,95 @@ function findLargestInlineAssets(snapshot: AppState): string[] {
     .sort((a, b) => b.bytes - a.bytes)
     .slice(0, 3)
     .map((h) => h.label);
+}
+
+const IDB_NAME = 'department_os_cache';
+const IDB_STORE = 'snapshots';
+const IDB_PENDING_KEY = 'pending_main';
+
+function openBackupDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function savePendingBackup(data: Partial<AppState>, savedAt: string): Promise<void> {
+  const db = await openBackupDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put({ data, savedAt }, IDB_PENDING_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function loadPendingBackup(): Promise<{ data: Partial<AppState>; savedAt: string } | null> {
+  const db = await openBackupDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(IDB_PENDING_KEY);
+      req.onsuccess = () => {
+        db.close();
+        resolve((req.result as { data: Partial<AppState>; savedAt: string } | undefined) ?? null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+async function clearPendingBackup(): Promise<void> {
+  const db = await openBackupDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(IDB_PENDING_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
 }
 
 const OFFLOAD_THRESHOLD_BYTES = 120_000;
@@ -298,6 +389,14 @@ interface AppContextValue {
   updateStaff: (id: string, patch: Partial<User>) => void;
   deleteStaff: (id: string) => void;
   updateOwnProfile: (patch: Partial<Pick<User, 'fullName' | 'avatarUrl' | 'location' | 'phone' | 'bio' | 'password'>>) => void;
+  createVacantRole: (role: Omit<VacantRole, 'id' | 'isVacant' | 'createdAt'>) => VacantRole;
+  deleteVacantRole: (id: string) => void;
+  assignStaffToVacantRole: (userId: string, vacantRoleId: string) => void;
+  restoreOrgUndoSnapshot: (snapshot: {
+    managerLinks: Record<string, string | null>;
+    vacantRoles: VacantRole[];
+    label?: string;
+  }) => void;
 
   // Onboarding
   toggleOnboardingItem: (userId: string, itemId: string) => void;
@@ -691,6 +790,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const isTimeout = writeError.code === '57014' || msg.toLowerCase().includes('timeout');
           const attempt = retryCountRef.current;
 
+          // Preserve latest changes locally in IndexedDB so edits are never lost on timeout
+          void savePendingBackup(preparedSnapshot, nowIso);
+
           if (attempt < 3) {
             console.warn(`Cloud save retry ${attempt + 1}/3`, writeError);
             setCloudStatus('connecting');
@@ -706,26 +808,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const sizeMb = (payloadJson.length / 1024 / 1024).toFixed(2);
               notify(
                 isTimeout
-                  ? `Database save timed out (${sizeMb} MB payload). Automatically retrying in ${Math.round(delayMs / 1000)}s...`
+                  ? `Database save timed out (${sizeMb} MB payload). Changes kept locally and retrying in ${Math.round(delayMs / 1000)}s...`
                   : `Failed to save changes to database${msg ? ` (${msg})` : ''}. Retrying...`,
                 'warning'
               );
             }
           } else {
-            console.error('Cloud save failed', writeError);
+            const oversized = findLargestInlineAssets(preparedSnapshot);
+            if (isTimeout && oversized.length > 0) {
+              console.warn('Cloud save timed out due to oversized embedded files:', oversized, writeError);
+            } else {
+              console.error('Cloud save failed', writeError);
+            }
             setCloudStatus('error');
             if (!options?.silentError) {
               const sizeMb = (payloadJson.length / 1024 / 1024).toFixed(2);
-              const oversized = findLargestInlineAssets(preparedSnapshot);
               const assetHint =
                 oversized.length > 0
                   ? ` Largest embedded files: ${oversized.join(', ')}.`
                   : '';
               notify(
                 isTimeout
-                  ? `Database save timed out (${sizeMb} MB payload).${assetHint} Replace large inline PDFs/files with Google Drive or external URLs (or enable the Supabase "lms-media" storage bucket).`
+                  ? `Changes saved locally, but cloud sync timed out (${sizeMb} MB payload).${assetHint} Replace large inline PDFs with Google Drive / external links (or create the Supabase "lms-media" storage bucket).`
                   : `Failed to save changes to database${msg ? ` (${msg})` : ''}.`,
-                'error'
+                isTimeout ? 'warning' : 'error'
               );
             }
           }
@@ -743,6 +849,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         remoteUpdatedAt.current = nowIso;
         setLastCloudSyncAt(nowIso);
         setCloudStatus('synced');
+        void clearPendingBackup();
         if (wasRetrying) {
           notify('Connection recovered — changes saved to database', 'success');
         }
@@ -823,15 +930,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         rowExistsInCloudRef.current = true;
         const remoteData = data.data as Partial<AppState>;
-        const hydrated = restoreSession(buildHydratedState(stateRef.current, remoteData));
-        lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
+        const pendingLocal = await loadPendingBackup();
+        const remoteTs = data.updated_at ? new Date(data.updated_at).getTime() : 0;
+        const localTs = pendingLocal?.savedAt ? new Date(pendingLocal.savedAt).getTime() : 0;
+        const useLocalBackup = Boolean(pendingLocal?.data && localTs > remoteTs);
+
+        const hydrated = restoreSession(
+          buildHydratedState(stateRef.current, useLocalBackup ? pendingLocal!.data : remoteData)
+        );
+        lastSavedPayloadRef.current = JSON.stringify(
+          serializeForCloud(
+            useLocalBackup ? buildHydratedState(stateRef.current, remoteData) : hydrated
+          )
+        );
         remoteUpdatedAt.current = data.updated_at ?? null;
-        pendingSave.current = false;
+        pendingSave.current = useLocalBackup;
         setState(hydrated);
         setLastCloudSyncAt(data.updated_at ?? null);
-        setCloudStatus('synced');
+        setCloudStatus(useLocalBackup ? 'connecting' : 'synced');
         cloudReady.current = true;
         setIsCloudHydrating(false);
+        if (useLocalBackup) {
+          notify('Restored unsynced local changes — retrying cloud sync', 'info');
+        }
       } catch (err) {
         if (cancelled) return;
         console.error('Unexpected cloud sync error', err);
@@ -864,7 +985,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
       void persistWorkspaceSnapshot(stateRef.current);
-    }, 650);
+    }, 1000);
 
     return () => {
       if (saveTimerRef.current) {
@@ -1413,10 +1534,133 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               managerId: u.managerId === id ? null : u.managerId,
               mentorId: u.mentorId === id ? null : u.mentorId,
             })),
+          vacantRoles: (prev.vacantRoles ?? []).map((v) =>
+            v.managerId === id ? { ...v, managerId: null } : v
+          ),
           auditLogs: [audit, ...prev.auditLogs],
         };
       });
       notify('Staff member removed');
+    },
+    [makeAudit, notify]
+  );
+
+  const createVacantRole = useCallback(
+    (roleInput: Omit<VacantRole, 'id' | 'isVacant' | 'createdAt'>): VacantRole => {
+      const created: VacantRole = {
+        ...roleInput,
+        id: uid('vac'),
+        isVacant: true,
+        createdAt: new Date().toISOString().slice(0, 10),
+      };
+      setState((prev) => {
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'org-chart',
+          'vacantRoles',
+          created.id,
+          `Added planned/vacant role: ${created.title}`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          vacantRoles: [...(prev.vacantRoles ?? []), created],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify(`Added vacant role "${created.title}"`);
+      return created;
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteVacantRole = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = (prev.vacantRoles ?? []).find((v) => v.id === id);
+        if (!existing) return prev;
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'org-chart',
+          'vacantRoles',
+          id,
+          `Removed vacant role: ${existing.title}`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          vacantRoles: (prev.vacantRoles ?? []).filter((v) => v.id !== id),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Vacant role removed', 'info');
+    },
+    [makeAudit, notify]
+  );
+
+  const assignStaffToVacantRole = useCallback(
+    (userId: string, vacantRoleId: string) => {
+      setState((prev) => {
+        const user = prev.users.find((u) => u.id === userId);
+        const vacant = (prev.vacantRoles ?? []).find((v) => v.id === vacantRoleId);
+        if (!user || !vacant) return prev;
+        const nextManagerId = vacant.managerId && vacant.managerId !== user.id ? vacant.managerId : null;
+        const updatedUser: User = { ...user, managerId: nextManagerId };
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'org-chart',
+          'users',
+          user.id,
+          `Assigned ${user.fullName} to planned slot "${vacant.title}"`,
+          { managerId: user.managerId, vacant },
+          { managerId: nextManagerId }
+        );
+        return {
+          ...prev,
+          users: prev.users.map((u) => (u.id === userId ? updatedUser : u)),
+          vacantRoles: (prev.vacantRoles ?? []).filter((v) => v.id !== vacantRoleId),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Assigned staff member to planned role slot');
+    },
+    [makeAudit, notify]
+  );
+
+  const restoreOrgUndoSnapshot = useCallback(
+    (snapshot: {
+      managerLinks: Record<string, string | null>;
+      vacantRoles: VacantRole[];
+      label?: string;
+    }) => {
+      setState((prev) => {
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'org-chart',
+          'users',
+          'org-undo',
+          snapshot.label ? `Undid ${snapshot.label}` : 'Undid org chart change',
+          null,
+          null
+        );
+        return {
+          ...prev,
+          users: prev.users.map((u) =>
+            Object.prototype.hasOwnProperty.call(snapshot.managerLinks, u.id)
+              ? { ...u, managerId: snapshot.managerLinks[u.id] }
+              : u
+          ),
+          vacantRoles: clone(snapshot.vacantRoles),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify(snapshot.label ? `Undid ${snapshot.label}` : 'Reverted org chart change', 'info');
     },
     [makeAudit, notify]
   );
@@ -3533,6 +3777,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     updateStaff,
     deleteStaff,
     updateOwnProfile,
+    createVacantRole,
+    deleteVacantRole,
+    assignStaffToVacantRole,
+    restoreOrgUndoSnapshot,
     toggleOnboardingItem,
     createOnboardingItem,
     deleteOnboardingItem,

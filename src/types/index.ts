@@ -69,6 +69,15 @@ export interface User {
   positionHistory?: PositionHistoryEntry[];
 }
 
+export interface VacantRole {
+  id: string;
+  title: string;
+  managerId: string | null;
+  department?: string;
+  isVacant: true;
+  createdAt: string;
+}
+
 export interface OnboardingChecklistItem {
   id: string;
   title: string;
@@ -412,6 +421,7 @@ export interface AppState {
   roles: Role[];
   positions: Position[];
   users: User[];
+  vacantRoles: VacantRole[];
   onboardingItems: OnboardingChecklistItem[];
   announcements: Announcement[];
   customers: CustomerEntity[];

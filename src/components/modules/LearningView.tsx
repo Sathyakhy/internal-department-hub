@@ -2125,23 +2125,36 @@ export const LearningView: React.FC = () => {
                           <div className="space-y-1.5">
                             <div className="flex items-center gap-2">
                               {les.content.startsWith('data:') ? (
-                                <div className="flex-1 flex items-center justify-between gap-2 rounded border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-800 dark:text-emerald-300">
-                                  <span className="font-medium truncate">
-                                    Embedded {les.type === 'pdf' ? 'PDF document' : 'video file'} ready (
-                                    {(estimateDataUrlBytes(les.content) / 1024 / 1024).toFixed(2)} MB)
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const next = [...builderForm.modules];
-                                      next[mIdx].lessons[lIdx].content = '';
-                                      setBuilderForm({ ...builderForm, modules: next });
-                                    }}
-                                    className="text-neutral-500 hover:text-red-600 dark:hover:text-red-400 font-medium shrink-0"
-                                  >
-                                    Clear
-                                  </button>
-                                </div>
+                                (() => {
+                                  const sizeMb = estimateDataUrlBytes(les.content) / 1024 / 1024;
+                                  const isOversized = sizeMb >= 1.0;
+                                  return (
+                                    <div
+                                      className={`flex-1 flex items-center justify-between gap-2 rounded border px-2.5 py-1 text-xs ${
+                                        isOversized
+                                          ? 'border-amber-300 dark:border-amber-500/40 bg-amber-50/80 dark:bg-amber-500/10 text-amber-900 dark:text-amber-300'
+                                          : 'border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                                      }`}
+                                    >
+                                      <span className="font-medium truncate">
+                                        {isOversized
+                                          ? `Large inline ${les.type === 'pdf' ? 'PDF' : 'file'} (${sizeMb.toFixed(2)} MB) — switch to URL or Storage bucket to prevent timeouts`
+                                          : `Embedded ${les.type === 'pdf' ? 'PDF document' : 'video file'} ready (${sizeMb.toFixed(2)} MB)`}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const next = [...builderForm.modules];
+                                          next[mIdx].lessons[lIdx].content = '';
+                                          setBuilderForm({ ...builderForm, modules: next });
+                                        }}
+                                        className="text-neutral-600 dark:text-neutral-300 hover:text-red-600 dark:hover:text-red-400 font-medium shrink-0"
+                                      >
+                                        {isOversized ? 'Switch to URL' : 'Clear'}
+                                      </button>
+                                    </div>
+                                  );
+                                })()
                               ) : (
                                 <input
                                   type="text"
@@ -2201,8 +2214,8 @@ export const LearningView: React.FC = () => {
                             {(les.type === 'video' || les.type === 'pdf') && (
                               <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
                                 {les.type === 'video'
-                                  ? 'Supports MP4/WebM/MOV uploads up to 50 MB (via Supabase "lms-media" bucket; 5 MB without bucket) or YouTube, Vimeo, Loom, and Google Drive links.'
-                                  : 'Supports PDF uploads up to 50 MB (via Supabase "lms-media" bucket; 5 MB without bucket) or direct / Google Drive PDF links.'}
+                                  ? 'Supports MP4/WebM/MOV uploads up to 50 MB (via Supabase "lms-media" bucket; 1.2 MB without bucket) or YouTube, Vimeo, Loom, and Google Drive links.'
+                                  : 'Supports PDF uploads up to 50 MB (via Supabase "lms-media" bucket; 1.2 MB without bucket) or direct / Google Drive PDF links.'}
                               </p>
                             )}
                             {lessonUploadErrors[les.id] && (

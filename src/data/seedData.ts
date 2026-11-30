@@ -308,6 +308,7 @@ export const SEED_STATE: AppState = {
     },
   ],
   enrollments: [],
+  vacantRoles: [],
   productHoldings: [],
   accomplishments: [],
   auditLogs: [],
