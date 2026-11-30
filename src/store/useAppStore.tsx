@@ -36,6 +36,7 @@ import {
   VendorEntity,
 } from '../types';
 import { getRowField, parseBooleanCell } from '../utils/excel';
+import { optimizeDataUrlImage } from '../utils/imageUpload';
 import { canEditModule, canViewModule, getEffectivePermission } from '../utils/rbac';
 import { hasJoinedOverMonths } from '../utils/tenure';
 
@@ -154,7 +155,7 @@ function scrubAuditValue(val: unknown): unknown {
     const str = JSON.stringify(val, (_k, v) =>
       typeof v === 'string' && v.startsWith('data:') && v.length > 200 ? '[MEDIA_OMITTED]' : v
     );
-    if (str.length > 1200) return '[SUMMARY_ONLY]';
+    if (str.length > 600) return '[SUMMARY_ONLY]';
     return JSON.parse(str);
   } catch {
     return null;
@@ -163,7 +164,7 @@ function scrubAuditValue(val: unknown): unknown {
 
 function serializeForCloud(s: AppState): Json {
   const { isAuthenticated: _ignoredAuth, currentUserId: _ignoredUser, auditLogs, ...rest } = s;
-  const trimmedAudits = (auditLogs ?? []).slice(0, 25).map((log) => ({
+  const trimmedAudits = (auditLogs ?? []).slice(0, 15).map((log) => ({
     ...log,
     before: scrubAuditValue(log.before),
     after: scrubAuditValue(log.after),
@@ -172,6 +173,36 @@ function serializeForCloud(s: AppState): Json {
     ...rest,
     auditLogs: trimmedAudits,
   } as unknown as Json;
+}
+
+function findLargestInlineAssets(snapshot: AppState): string[] {
+  const hits: { label: string; bytes: number }[] = [];
+  for (const c of snapshot.courses) {
+    for (const m of c.modules) {
+      for (const l of m.lessons) {
+        if (l.content?.startsWith('data:') && l.content.length >= 250_000) {
+          hits.push({
+            label: `${l.title} (${(l.content.length / 1024 / 1024).toFixed(1)} MB)`,
+            bytes: l.content.length,
+          });
+        }
+      }
+    }
+  }
+  for (const t of snapshot.tasks) {
+    for (const a of t.attachments) {
+      if (a.url?.startsWith('data:') && a.url.length >= 250_000) {
+        hits.push({
+          label: `${a.name} (${(a.url.length / 1024 / 1024).toFixed(1)} MB)`,
+          bytes: a.url.length,
+        });
+      }
+    }
+  }
+  return hits
+    .sort((a, b) => b.bytes - a.bytes)
+    .slice(0, 3)
+    .map((h) => h.label);
 }
 
 const OFFLOAD_THRESHOLD_BYTES = 120_000;
@@ -389,13 +420,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   const failedOffloadKeysRef = useRef<Set<string>>(new Set());
+  const storageBucketMissingRef = useRef(false);
+  const checkedImageSignaturesRef = useRef<Set<string>>(new Set());
+  const lastRefreshCheckAtRef = useRef(0);
 
   const offloadOversizedInlineAssets = useCallback(async (snapshot: AppState): Promise<AppState> => {
     const client = supabase;
-    if (!client) return snapshot;
 
     const uploadDataUrl = async (dataUrl: string, keyPrefix: string): Promise<string> => {
-      if (!dataUrl || !dataUrl.startsWith('data:') || dataUrl.length < OFFLOAD_THRESHOLD_BYTES) {
+      if (
+        !client ||
+        storageBucketMissingRef.current ||
+        !dataUrl ||
+        !dataUrl.startsWith('data:') ||
+        dataUrl.length < OFFLOAD_THRESHOLD_BYTES
+      ) {
         return dataUrl;
       }
       const sig = `${dataUrl.length}:${dataUrl.slice(0, 64)}`;
@@ -410,6 +449,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           upsert: true,
         });
         if (error) {
+          const msg = (error.message ?? '').toLowerCase();
+          if (msg.includes('bucket') || msg.includes('not found')) {
+            storageBucketMissingRef.current = true;
+          }
           failedOffloadKeysRef.current.add(sig);
           return dataUrl;
         }
@@ -421,12 +464,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
+    const compactImageIfNeeded = async (
+      dataUrl: string,
+      thresholdBytes: number,
+      options: { maxWidth: number; maxHeight: number; quality: number; preserveTransparency?: boolean }
+    ): Promise<string> => {
+      if (
+        !dataUrl ||
+        !dataUrl.startsWith('data:image/') ||
+        dataUrl.startsWith('data:image/svg+xml') ||
+        dataUrl.length < thresholdBytes
+      ) {
+        return dataUrl;
+      }
+      const sig = `img:${options.maxWidth}:${dataUrl.length}:${dataUrl.slice(0, 48)}`;
+      if (checkedImageSignaturesRef.current.has(sig)) return dataUrl;
+      checkedImageSignaturesRef.current.add(sig);
+      const optimized = await optimizeDataUrlImage(dataUrl, options);
+      if (optimized.length < dataUrl.length) {
+        checkedImageSignaturesRef.current.add(
+          `img:${options.maxWidth}:${optimized.length}:${optimized.slice(0, 48)}`
+        );
+        return optimized;
+      }
+      return dataUrl;
+    };
+
     let changed = false;
     const nextBranding = { ...snapshot.branding };
-    if (nextBranding.logoUrl?.startsWith('data:') && nextBranding.logoUrl.length >= OFFLOAD_THRESHOLD_BYTES) {
-      const url = await uploadDataUrl(nextBranding.logoUrl, 'logo');
-      if (url !== nextBranding.logoUrl) {
-        nextBranding.logoUrl = url;
+    if (nextBranding.logoUrl?.startsWith('data:')) {
+      let nextLogo = await uploadDataUrl(nextBranding.logoUrl, 'logo');
+      nextLogo = await compactImageIfNeeded(nextLogo, 35_000, {
+        maxWidth: 360,
+        maxHeight: 360,
+        quality: 0.84,
+        preserveTransparency: true,
+      });
+      if (nextLogo !== nextBranding.logoUrl) {
+        nextBranding.logoUrl = nextLogo;
         changed = true;
       }
     }
@@ -434,21 +509,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       nextBranding.defaultCertificateBg?.startsWith('data:') &&
       nextBranding.defaultCertificateBg.length >= OFFLOAD_THRESHOLD_BYTES
     ) {
-      const url = await uploadDataUrl(nextBranding.defaultCertificateBg, 'cert-bg');
-      if (url !== nextBranding.defaultCertificateBg) {
-        nextBranding.defaultCertificateBg = url;
+      let nextCert = await uploadDataUrl(nextBranding.defaultCertificateBg, 'cert-bg');
+      nextCert = await compactImageIfNeeded(nextCert, OFFLOAD_THRESHOLD_BYTES, {
+        maxWidth: 1400,
+        maxHeight: 1000,
+        quality: 0.8,
+      });
+      if (nextCert !== nextBranding.defaultCertificateBg) {
+        nextBranding.defaultCertificateBg = nextCert;
         changed = true;
       }
     }
 
     const nextUsers = await Promise.all(
       snapshot.users.map(async (u) => {
-        if (u.avatarUrl?.startsWith('data:') && u.avatarUrl.length >= OFFLOAD_THRESHOLD_BYTES) {
-          const url = await uploadDataUrl(u.avatarUrl, `avatar-${u.id}`);
-          if (url !== u.avatarUrl) {
-            changed = true;
-            return { ...u, avatarUrl: url };
-          }
+        if (!u.avatarUrl?.startsWith('data:')) return u;
+        let nextAvatar = await uploadDataUrl(u.avatarUrl, `avatar-${u.id}`);
+        nextAvatar = await compactImageIfNeeded(nextAvatar, 12_000, {
+          maxWidth: 160,
+          maxHeight: 160,
+          quality: 0.72,
+        });
+        if (nextAvatar !== u.avatarUrl) {
+          changed = true;
+          return { ...u, avatarUrl: nextAvatar };
         }
         return u;
       })
@@ -459,9 +543,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         let courseChanged = false;
         let certOverride = c.certificateBgOverride;
         if (certOverride?.startsWith('data:') && certOverride.length >= OFFLOAD_THRESHOLD_BYTES) {
-          const url = await uploadDataUrl(certOverride, `crs-cert-${c.id}`);
-          if (url !== certOverride) {
-            certOverride = url;
+          let nextOverride = await uploadDataUrl(certOverride, `crs-cert-${c.id}`);
+          nextOverride = await compactImageIfNeeded(nextOverride, OFFLOAD_THRESHOLD_BYTES, {
+            maxWidth: 1400,
+            maxHeight: 1000,
+            quality: 0.8,
+          });
+          if (nextOverride !== certOverride) {
+            certOverride = nextOverride;
             courseChanged = true;
             changed = true;
           }
@@ -471,14 +560,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             let modChanged = false;
             const nextLessons = await Promise.all(
               m.lessons.map(async (l) => {
-                if (l.content?.startsWith('data:') && l.content.length >= OFFLOAD_THRESHOLD_BYTES) {
-                  const url = await uploadDataUrl(l.content, `lesson-${l.id}`);
-                  if (url !== l.content) {
-                    modChanged = true;
-                    courseChanged = true;
-                    changed = true;
-                    return { ...l, content: url };
-                  }
+                if (!l.content?.startsWith('data:')) return l;
+                let nextContent = await uploadDataUrl(l.content, `lesson-${l.id}`);
+                nextContent = await compactImageIfNeeded(nextContent, 100_000, {
+                  maxWidth: 1280,
+                  maxHeight: 1280,
+                  quality: 0.78,
+                  preserveTransparency: true,
+                });
+                if (nextContent !== l.content) {
+                  modChanged = true;
+                  courseChanged = true;
+                  changed = true;
+                  return { ...l, content: nextContent };
                 }
                 return l;
               })
@@ -492,19 +586,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const nextTasks = await Promise.all(
       snapshot.tasks.map(async (t) => {
-        if (!t.attachments.some((a) => a.url?.startsWith('data:') && a.url.length >= OFFLOAD_THRESHOLD_BYTES)) {
+        if (!t.attachments.some((a) => a.url?.startsWith('data:') && a.url.length >= 100_000)) {
           return t;
         }
         let taskChanged = false;
         const nextAttachments = await Promise.all(
           t.attachments.map(async (att) => {
-            if (att.url?.startsWith('data:') && att.url.length >= OFFLOAD_THRESHOLD_BYTES) {
-              const url = await uploadDataUrl(att.url, `att-${att.id}`);
-              if (url !== att.url) {
-                taskChanged = true;
-                changed = true;
-                return { ...att, url };
-              }
+            if (!att.url?.startsWith('data:')) return att;
+            let nextUrl = await uploadDataUrl(att.url, `att-${att.id}`);
+            nextUrl = await compactImageIfNeeded(nextUrl, 100_000, {
+              maxWidth: 1280,
+              maxHeight: 1280,
+              quality: 0.78,
+              preserveTransparency: true,
+            });
+            if (nextUrl !== att.url) {
+              taskChanged = true;
+              changed = true;
+              return { ...att, url: nextUrl };
             }
             return att;
           })
@@ -571,7 +670,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const nowIso = new Date().toISOString();
-        let writeError: { message?: string } | null = null;
+        let writeError: { code?: string; message?: string } | null = null;
 
         if (rowExistsInCloudRef.current) {
           const { error } = await client
@@ -588,13 +687,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         if (writeError) {
-          console.error('Cloud save failed', writeError);
-          setCloudStatus('error');
           const msg = writeError.message ?? '';
-          const isTimeout = msg.toLowerCase().includes('timeout');
+          const isTimeout = writeError.code === '57014' || msg.toLowerCase().includes('timeout');
           const attempt = retryCountRef.current;
 
           if (attempt < 3) {
+            console.warn(`Cloud save retry ${attempt + 1}/3`, writeError);
+            setCloudStatus('connecting');
             const delayMs = attempt === 0 ? 2500 : attempt === 1 ? 6000 : 12000;
             retryCountRef.current = attempt + 1;
             if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
@@ -612,14 +711,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 'warning'
               );
             }
-          } else if (!options?.silentError) {
-            const sizeMb = (payloadJson.length / 1024 / 1024).toFixed(2);
-            notify(
-              isTimeout
-                ? `Could not save to database (${sizeMb} MB payload exceeded database timeout after retries). Try removing large inline PDFs/videos or using external links.`
-                : `Failed to save changes to database${msg ? ` (${msg})` : ''}.`,
-              'error'
-            );
+          } else {
+            console.error('Cloud save failed', writeError);
+            setCloudStatus('error');
+            if (!options?.silentError) {
+              const sizeMb = (payloadJson.length / 1024 / 1024).toFixed(2);
+              const oversized = findLargestInlineAssets(preparedSnapshot);
+              const assetHint =
+                oversized.length > 0
+                  ? ` Largest embedded files: ${oversized.join(', ')}.`
+                  : '';
+              notify(
+                isTimeout
+                  ? `Database save timed out (${sizeMb} MB payload).${assetHint} Replace large inline PDFs/files with Google Drive or external URLs (or enable the Supabase "lms-media" storage bucket).`
+                  : `Failed to save changes to database${msg ? ` (${msg})` : ''}.`,
+                'error'
+              );
+            }
           }
           return false;
         }
@@ -792,26 +900,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
-    const refresh = async () => {
+    const refresh = async (forceCheck = false) => {
       if (!cloudReady.current || pendingSave.current || isSavingRef.current) return;
+      const now = Date.now();
+      if (!forceCheck && now - lastRefreshCheckAtRef.current < 15_000) return;
+      lastRefreshCheckAtRef.current = now;
+
+      // Lightweight metadata check first (~100 bytes) to avoid pulling multi-MB JSONB every 15-30s
+      const { data: meta, error: metaError } = await client
+        .from('workspace_state')
+        .select('updated_at')
+        .eq('id', 'main')
+        .maybeSingle();
+      if (metaError || !meta?.updated_at || pendingSave.current || isSavingRef.current) return;
+      if (meta.updated_at === remoteUpdatedAt.current) return;
+
+      const remoteTs = new Date(meta.updated_at).getTime();
+      const localTs = remoteUpdatedAt.current ? new Date(remoteUpdatedAt.current).getTime() : 0;
+      if (remoteTs <= localTs + 1000) return;
+
       const { data, error } = await client
         .from('workspace_state')
         .select('data, updated_at')
         .eq('id', 'main')
         .maybeSingle();
       if (error || !data?.data || pendingSave.current || isSavingRef.current) return;
-      if (data.updated_at && data.updated_at === remoteUpdatedAt.current) return;
 
-      const remoteTs = data.updated_at ? new Date(data.updated_at).getTime() : 0;
-      const localTs = remoteUpdatedAt.current ? new Date(remoteUpdatedAt.current).getTime() : 0;
-      if (remoteTs > localTs + 1000) {
-        const hydrated = buildHydratedState(stateRef.current, data.data as Partial<AppState>);
-        lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
-        remoteUpdatedAt.current = data.updated_at;
-        setState(hydrated);
-        setLastCloudSyncAt(data.updated_at);
-        setCloudStatus('synced');
-      }
+      const hydrated = buildHydratedState(stateRef.current, data.data as Partial<AppState>);
+      lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
+      remoteUpdatedAt.current = data.updated_at;
+      setState(hydrated);
+      setLastCloudSyncAt(data.updated_at);
+      setCloudStatus('synced');
     };
 
     const onVisibility = () => {
@@ -828,8 +948,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onFocus);
     const interval = setInterval(() => {
-      void refresh();
-    }, 15000);
+      void refresh(true);
+    }, 30000);
 
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);

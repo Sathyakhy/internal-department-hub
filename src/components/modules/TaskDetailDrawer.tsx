@@ -12,8 +12,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { supabase } from '../../integrations/supabase/client';
 import { useAppStore } from '../../store/useAppStore';
 import { Task, TaskAttachment, TaskPriority, TaskStatus } from '../../types';
+import { readAndOptimizeImage } from '../../utils/imageUpload';
 import {
   getTaskCompletionDate,
   getTaskScheduleConflicts,
@@ -128,36 +130,82 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
     notify('Dependency removed', 'info');
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!editable) return;
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const maxBytes = 5_000_000;
+    const maxBytes = 10_000_000;
     if (file.size > maxBytes) {
       notify(
-        `Attachment "${file.name}" (${(file.size / 1024 / 1024).toFixed(1)} MB) exceeds the 5.0 MB direct upload limit. Please compress the file or share an external link in comments.`,
+        `Attachment "${file.name}" (${(file.size / 1024 / 1024).toFixed(1)} MB) exceeds the 10.0 MB upload limit. Share an external link in comments instead.`,
         'error'
       );
       return;
     }
-    const reader = new FileReader();
-    reader.onerror = () => {
-      notify(`Failed to read attachment "${file.name}". Please ensure the file is accessible and not corrupted.`, 'error');
+
+    let uploadedUrl: string | null = null;
+    if (supabase) {
+      try {
+        const safeName = file.name.replace(/[^a-zA-Z0-9._-]+/g, '_');
+        const path = `tasks/${task.id}/${Date.now()}-${safeName}`;
+        const { error } = await supabase.storage.from('lms-media').upload(path, file, {
+          contentType: file.type || 'application/octet-stream',
+          upsert: false,
+        });
+        if (!error) {
+          const { data } = supabase.storage.from('lms-media').getPublicUrl(path);
+          if (data?.publicUrl) uploadedUrl = data.publicUrl;
+        }
+      } catch {
+        // Fallback below if storage bucket is unavailable
+      }
+    }
+
+    if (!uploadedUrl && file.type.startsWith('image/')) {
+      try {
+        uploadedUrl = await readAndOptimizeImage(file, {
+          maxWidth: 1280,
+          maxHeight: 1280,
+          quality: 0.78,
+          preserveTransparency: true,
+        });
+      } catch {
+        // Fallback to FileReader below
+      }
+    }
+
+    if (!uploadedUrl) {
+      const inlineCap = 400_000;
+      if (file.size > inlineCap) {
+        notify(
+          `Attachment "${file.name}" (${(file.size / 1024).toFixed(0)} KB) exceeds the 400 KB inline limit while cloud storage bucket is unavailable. Share an external link in comments instead.`,
+          'error'
+        );
+        return;
+      }
+      uploadedUrl = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onerror = () => {
+          notify(`Failed to read attachment "${file.name}". Please ensure the file is accessible.`, 'error');
+          resolve(null);
+        };
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.readAsDataURL(file);
+      });
+      if (!uploadedUrl) return;
+    }
+
+    const att: TaskAttachment = {
+      id: `att-${Date.now().toString(36)}`,
+      name: file.name,
+      size: `${Math.max(1, Math.round(file.size / 1024))} KB`,
+      type: file.type || 'application/octet-stream',
+      url: uploadedUrl,
+      uploadedAt: new Date().toISOString().slice(0, 10),
     };
-    reader.onload = () => {
-      const att: TaskAttachment = {
-        id: `att-${Date.now().toString(36)}`,
-        name: file.name,
-        size: `${Math.max(1, Math.round(file.size / 1024))} KB`,
-        type: file.type || 'application/octet-stream',
-        url: typeof reader.result === 'string' ? reader.result : '#',
-        uploadedAt: new Date().toISOString().slice(0, 10),
-      };
-      updateTask(task.id, { attachments: [...task.attachments, att] });
-      notify(`Attached "${file.name}"`);
-    };
-    reader.readAsDataURL(file);
+    updateTask(task.id, { attachments: [...task.attachments, att] });
+    notify(`Attached "${file.name}"`);
   };
 
   const handleDeleteAttachment = (attId: string) => {

@@ -38,6 +38,7 @@ import {
   LessonType,
   QuizQuestion,
 } from '../../types';
+import { readAndOptimizeImage } from '../../utils/imageUpload';
 import { downloadCsv } from '../../utils/rbac';
 import { sanitizeLessonHtml, stripHtmlToText } from '../../utils/sanitizeHtml';
 import { ImageUploadField } from '../common/ImageUploadField';
@@ -48,7 +49,7 @@ type LmsTab = 'catalog' | 'builder' | 'reporting';
 
 const LMS_STORAGE_BUCKET = 'lms-media';
 const MAX_LESSON_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB via Supabase Storage
-const MAX_INLINE_FALLBACK_BYTES = 5_000_000; // 5 MB inline fallback if Storage bucket is not yet created
+const MAX_INLINE_FALLBACK_BYTES = 1_200_000; // 1.2 MB inline fallback if Storage bucket is not yet created
 
 const resolveVideoSource = (
   raw: string
@@ -523,7 +524,34 @@ export const LearningView: React.FC = () => {
         }
       }
 
-      // 2. Fallback to inline embedding when file <= 5 MB and Storage bucket is not yet set up
+      // 2. If it's an image and Storage bucket is unavailable, optimize & embed compactly
+      if (file.type.startsWith('image/')) {
+        const optimizedImage = await readAndOptimizeImage(file, {
+          maxWidth: 1280,
+          maxHeight: 1280,
+          quality: 0.78,
+          preserveTransparency: true,
+        });
+        if (optimizedImage.length <= 1_600_000) {
+          setBuilderForm((prev) => {
+            const nextMods = prev.modules.map((m, mi) =>
+              mi === modIdx
+                ? {
+                    ...m,
+                    lessons: m.lessons.map((l, li) =>
+                      li === lesIdx ? { ...l, content: optimizedImage } : l
+                    ),
+                  }
+                : m
+            );
+            return { ...prev, modules: nextMods };
+          });
+          notify(`Loaded optimized "${file.name}". Click Save Course to persist.`);
+          return;
+        }
+      }
+
+      // 3. Fallback to inline embedding when file <= 1.2 MB and Storage bucket is not yet set up
       if (file.size <= MAX_INLINE_FALLBACK_BYTES) {
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -557,11 +585,11 @@ export const LearningView: React.FC = () => {
         return;
       }
 
-      // 3. File is between 5 MB and 50 MB and Supabase Storage bucket 'lms-media' is not enabled yet
+      // 4. File exceeds inline fallback and Supabase Storage bucket 'lms-media' is not enabled yet
       const bucketHint = storageFailureReason
         ? ` (${storageFailureReason})`
         : '';
-      const msg = `File "${file.name}" is ${sizeMb} MB. Direct uploads between 5 MB and 50 MB require the "${LMS_STORAGE_BUCKET}" bucket in Supabase Storage${bucketHint}. Alternatively, paste a Google Drive, YouTube, Vimeo, or SharePoint link instead.`;
+      const msg = `File "${file.name}" is ${sizeMb} MB. Direct uploads over 1.2 MB require the "${LMS_STORAGE_BUCKET}" bucket in Supabase Storage${bucketHint}. Alternatively, paste a Google Drive, YouTube, Vimeo, or SharePoint link instead.`;
       setLessonError(msg);
       notify(msg, 'error');
     } catch (err) {
