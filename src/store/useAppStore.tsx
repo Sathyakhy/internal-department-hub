@@ -1,11 +1,7 @@
 import { supabase } from '../integrations/supabase/client';
 import type { Json } from '../integrations/supabase/types';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  buildStarterTasksForProject,
-  STARTER_TEMPLATE_PROJECTS,
-  STARTER_TEMPLATE_TASKS,
-} from '../data/projectTemplates';
+import { addDaysIso } from '../data/projectTemplates';
 import { DEFAULT_CERT_BG, LEGACY_DEFAULT_CERT_BG, SEED_STATE } from '../data/seedData';
 import {
   Announcement,
@@ -96,10 +92,16 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     contactEmail: v.contactEmail ?? '',
     contacts: v.contacts ?? [],
   }));
-  const nextProjects: Project[] = (incoming.projects ?? prev.projects ?? baseSeed.projects).map((p) => ({
-    ...p,
-    projectType: p.projectType ?? ('Implement' as ProjectType),
-  }));
+  const rawProjects = incoming.projects ?? prev.projects ?? baseSeed.projects;
+  const removedTemplateProjectIds = new Set(
+    rawProjects.filter((p) => p.isTemplate).map((p) => p.id)
+  );
+  const nextProjects: Project[] = rawProjects
+    .filter((p) => !p.isTemplate)
+    .map((p) => ({
+      ...p,
+      projectType: p.projectType ?? ('Implement' as ProjectType),
+    }));
   const validVendorIds = new Set(nextVendors.map((v) => v.id));
   const rawProducts = incoming.products ?? prev.products ?? baseSeed.products;
   const nextProducts: ProductEntity[] = rawProducts.map((p) => {
@@ -114,22 +116,9 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
       description: raw.description ?? '',
     };
   });
-  let nextTasks = incoming.tasks ?? prev.tasks ?? baseSeed.tasks;
-
-  for (const starterTpl of STARTER_TEMPLATE_PROJECTS) {
-    const hasTypeTemplate = nextProjects.some(
-      (p) => p.isTemplate && (p.projectType ?? 'Implement') === starterTpl.projectType
-    );
-    if (!hasTypeTemplate) {
-      nextProjects.push(clone(starterTpl));
-      const starterTasksForTpl = STARTER_TEMPLATE_TASKS.filter((t) => t.projectId === starterTpl.id);
-      const existingTaskIds = new Set(nextTasks.map((t) => t.id));
-      nextTasks = [
-        ...nextTasks,
-        ...starterTasksForTpl.filter((t) => !existingTaskIds.has(t.id)).map((t) => clone(t)),
-      ];
-    }
-  }
+  const nextTasks = (incoming.tasks ?? prev.tasks ?? baseSeed.tasks).filter(
+    (t) => !removedTemplateProjectIds.has(t.projectId)
+  );
 
   const nextProjectUpdates = (incoming.projectUpdates ?? prev.projectUpdates ?? baseSeed.projectUpdates).map(
     (u) => ({
@@ -435,14 +424,18 @@ interface AppContextValue {
   deleteProduct: (id: string) => void;
 
   // Projects & Tasks
-  createProject: (
-    proj: Omit<Project, 'id' | 'createdAt'>,
-    options?: { loadStarterTemplate?: boolean }
-  ) => Project;
+  createProject: (proj: Omit<Project, 'id' | 'createdAt'>) => Project;
   updateProject: (id: string, patch: Partial<Project>) => void;
   deleteProject: (id: string) => void;
-  saveProjectAsTemplate: (projectId: string) => void;
-  createProjectFromTemplate: (templateId: string, newName: string) => Project | null;
+  duplicateProject: (
+    sourceProjectId: string,
+    options: {
+      name: string;
+      startDate: string;
+      dueDate: string;
+      status: Project['status'];
+    }
+  ) => Project | null;
   postProjectUpdate: (
     projectId: string,
     message: string,
@@ -2110,22 +2103,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Projects & Tasks
   const createProject = useCallback(
-    (proj: Omit<Project, 'id' | 'createdAt'>, options?: { loadStarterTemplate?: boolean }) => {
+    (proj: Omit<Project, 'id' | 'createdAt'>) => {
       const created: Project = {
         ...proj,
+        isTemplate: false,
         id: uid('proj'),
         createdAt: new Date().toISOString(),
       };
-      const starterTasks =
-        options?.loadStarterTemplate && !created.isTemplate
-          ? buildStarterTasksForProject(
-              created.id,
-              created.projectType ?? 'Implement',
-              created.startDate,
-              created.dueDate,
-              created.ownerId
-            )
-          : [];
       setState((prev) => {
         const audit = makeAudit(
           prev,
@@ -2133,22 +2117,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           'projects',
           'projects',
           created.id,
-          `Created project "${created.name}"${starterTasks.length > 0 ? ` with ${starterTasks.length} starter tasks` : ''}`,
+          `Created project "${created.name}"`,
           null,
           created
         );
         return {
           ...prev,
           projects: [created, ...prev.projects],
-          tasks: starterTasks.length > 0 ? [...prev.tasks, ...starterTasks] : prev.tasks,
           auditLogs: [audit, ...prev.auditLogs],
         };
       });
-      notify(
-        starterTasks.length > 0
-          ? `Project "${proj.name}" created with ${starterTasks.length} starter tasks`
-          : `Project "${proj.name}" created`
-      );
+      notify(`Project "${proj.name}" created`);
       return created;
     },
     [makeAudit, notify]
@@ -2210,89 +2189,88 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [makeAudit, notify]
   );
 
-  const cloneTasksForProject = (sourceTasks: Task[], targetProjectId: string): Task[] => {
-    const idMap = new Map<string, string>();
-    for (const t of sourceTasks) {
-      idMap.set(t.id, uid('tsk'));
-    }
-    const now = new Date().toISOString();
-    return sourceTasks.map((t) => ({
-      ...clone(t),
-      id: idMap.get(t.id)!,
-      projectId: targetProjectId,
-      parentId: t.parentId ? idMap.get(t.parentId) ?? null : null,
-      predecessorIds: t.predecessorIds.map((pid) => idMap.get(pid)).filter((x): x is string => Boolean(x)),
-      updatedAt: now,
-    }));
-  };
-
-  const saveProjectAsTemplate = useCallback(
-    (projectId: string) => {
-      setState((prev) => {
-        const src = prev.projects.find((p) => p.id === projectId);
-        if (!src) return prev;
-        const tplId = uid('proj-tpl');
-        const template: Project = {
-          ...clone(src),
-          id: tplId,
-          name: `${src.name} (Template)`,
-          isTemplate: true,
-          archived: false,
-          createdAt: new Date().toISOString(),
-        };
-        const srcTasks = prev.tasks.filter((t) => t.projectId === projectId && !t.archived);
-        const clonedTasks = cloneTasksForProject(srcTasks, tplId);
-        const audit = makeAudit(
-          prev,
-          'CREATE',
-          'projects',
-          'projects',
-          tplId,
-          `Saved project "${src.name}" as reusable template`,
-          null,
-          template
-        );
-        return {
-          ...prev,
-          projects: [template, ...prev.projects],
-          tasks: [...prev.tasks, ...clonedTasks],
-          auditLogs: [audit, ...prev.auditLogs],
-        };
-      });
-      notify('Project saved as reusable template');
-    },
-    [makeAudit, notify]
-  );
-
-  const createProjectFromTemplate = useCallback(
-    (templateId: string, newName: string) => {
+  const duplicateProject = useCallback(
+    (
+      sourceProjectId: string,
+      options: {
+        name: string;
+        startDate: string;
+        dueDate: string;
+        status: Project['status'];
+      }
+    ) => {
       let createdProject: Project | null = null;
+      let copiedTaskCount = 0;
+
       setState((prev) => {
-        const tpl = prev.projects.find((p) => p.id === templateId);
-        if (!tpl) return prev;
+        const src = prev.projects.find((p) => p.id === sourceProjectId);
+        if (!src) return prev;
+
         const projId = uid('proj');
+        const nextName = options.name.trim() || `${src.name} (Copy)`;
+        const nextStart = options.startDate || src.startDate;
+        const nextDue = options.dueDate || src.dueDate;
+        const stakeholderUserIds = (src.pms ?? [])
+          .map((pm) => pm.userId)
+          .filter((x): x is string => Boolean(x));
+
         createdProject = {
-          ...clone(tpl),
+          ...clone(src),
           id: projId,
-          name: newName.trim() || `${tpl.name.replace(' (Template)', '')} Copy`,
+          name: nextName,
+          startDate: nextStart,
+          dueDate: nextDue,
+          status: options.status,
           isTemplate: false,
           archived: false,
-          status: 'Active',
           ownerId: prev.currentUserId,
+          memberIds: Array.from(new Set([prev.currentUserId, ...stakeholderUserIds])),
           createdAt: new Date().toISOString(),
         };
-        const tplTasks = prev.tasks.filter((t) => t.projectId === templateId);
-        const clonedTasks = cloneTasksForProject(tplTasks, projId);
+
+        const oldStartMs = new Date(`${src.startDate}T00:00:00Z`).getTime();
+        const newStartMs = new Date(`${nextStart}T00:00:00Z`).getTime();
+        const deltaDays =
+          !Number.isNaN(oldStartMs) && !Number.isNaN(newStartMs)
+            ? Math.round((newStartMs - oldStartMs) / 86400000)
+            : 0;
+
+        const srcTasks = prev.tasks.filter((t) => t.projectId === sourceProjectId && !t.archived);
+        const idMap = new Map<string, string>();
+        for (const t of srcTasks) {
+          idMap.set(t.id, uid('tsk'));
+        }
+        const nowIso = new Date().toISOString();
+
+        const clonedTasks: Task[] = srcTasks.map((t) => ({
+          ...clone(t),
+          id: idMap.get(t.id)!,
+          projectId: projId,
+          parentId: t.parentId ? idMap.get(t.parentId) ?? null : null,
+          predecessorIds: t.predecessorIds
+            .map((pid) => idMap.get(pid))
+            .filter((x): x is string => Boolean(x)),
+          startDate: deltaDays !== 0 ? addDaysIso(t.startDate, deltaDays) : t.startDate,
+          dueDate: deltaDays !== 0 ? addDaysIso(t.dueDate, deltaDays) : t.dueDate,
+          status: 'todo',
+          progress: 0,
+          completedAt: null,
+          updatedAt: nowIso,
+        }));
+
+        copiedTaskCount = clonedTasks.length;
+
         const audit = makeAudit(
           prev,
           'CREATE',
           'projects',
           'projects',
           projId,
-          `Created project "${createdProject.name}" from template "${tpl.name}"`,
+          `Duplicated project "${src.name}" as "${createdProject.name}" (${copiedTaskCount} tasks reset to todo)`,
           null,
           createdProject
         );
+
         return {
           ...prev,
           projects: [createdProject, ...prev.projects],
@@ -2300,7 +2278,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           auditLogs: [audit, ...prev.auditLogs],
         };
       });
-      notify('Project created from template');
+
+      if (createdProject) {
+        notify(
+          `Duplicated project "${(createdProject as Project).name}"${
+            copiedTaskCount > 0 ? ` (${copiedTaskCount} tasks reset to todo)` : ''
+          }`
+        );
+      }
       return createdProject;
     },
     [makeAudit, notify]
@@ -3839,8 +3824,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     createProject,
     updateProject,
     deleteProject,
-    saveProjectAsTemplate,
-    createProjectFromTemplate,
+    duplicateProject,
     postProjectUpdate,
     createProjectLog,
     updateProjectLog,

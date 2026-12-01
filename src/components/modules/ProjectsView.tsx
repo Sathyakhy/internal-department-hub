@@ -7,12 +7,15 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   ClipboardList,
   Copy,
   Download,
   Edit2,
   FolderKanban,
   GanttChart,
+  LayoutGrid,
+  List,
   ListTree,
   MessageSquarePlus,
   Plus,
@@ -20,6 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { addDaysIso, diffDaysInclusive } from '../../data/projectTemplates';
 import { useAppStore } from '../../store/useAppStore';
 import {
   ExternalContact,
@@ -80,7 +84,11 @@ function getTabsForProjectType(type: ProjectType) {
     ];
   }
   if (type === 'Support') {
-    return [{ id: 'support-log' as ProjectSubView, label: 'Support Log', Icon: ClipboardList }];
+    return [
+      { id: 'support-log' as ProjectSubView, label: 'Support Log', Icon: ClipboardList },
+      { id: 'list' as ProjectSubView, label: 'To-Do List', Icon: ListTree },
+      { id: 'updates' as ProjectSubView, label: 'Status Updates', Icon: MessageSquarePlus },
+    ];
   }
   return [
     { id: 'ms-project' as ProjectSubView, label: 'MS Project Plan', Icon: GanttChart },
@@ -125,8 +133,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     createProject,
     updateProject,
     deleteProject,
-    saveProjectAsTemplate,
-    createProjectFromTemplate,
+    duplicateProject,
     postProjectUpdate,
     createProjectLog,
     updateProjectLog,
@@ -135,6 +142,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     deleteFilterPreset,
     createTask,
     updateTask,
+    deleteTask,
     duplicateTask,
     bulkUpdateTasks,
     updateCustomer,
@@ -144,27 +152,52 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   } = useAppStore();
 
   const editable = canEdit('projects');
+  const isAdmin = currentUser.roleIds.includes('role-admin');
+
+  const accessibleProjects = useMemo(() => {
+    const userNameLower = currentUser.fullName.trim().toLowerCase();
+    return state.projects.filter((p) => {
+      if (p.isTemplate) return false;
+      if (isAdmin) return true;
+      if (p.ownerId === currentUser.id) return true;
+      return p.pms.some(
+        (pm) =>
+          pm.userId === currentUser.id ||
+          (pm.category === 'Internal (eCam)' && pm.name.trim().toLowerCase() === userNameLower)
+      );
+    });
+  }, [state.projects, isAdmin, currentUser.id, currentUser.fullName]);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string>(
-    state.projects.find((p) => !p.isTemplate && !p.archived)?.id ?? state.projects[0]?.id ?? ''
+    accessibleProjects.find((p) => !p.archived)?.id ?? accessibleProjects[0]?.id ?? ''
   );
   const [subView, setSubView] = useState<ProjectSubView>('ms-project');
 
-  // Project Filters & Presets
-  const [showTemplatesTab, setShowTemplatesTab] = useState(false);
+  // Project Filters, View Mode & Presets
+  const [projectQuery, setProjectQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<ProjectType | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState<ProjectStatus | 'all'>('all');
   const [priorityFilter, setPriorityFilter] = useState<ProjectPriority | 'all'>('all');
   const [pmQuery, setPmQuery] = useState('');
   const [overdueOnly, setOverdueOnly] = useState(false);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [presetName, setPresetName] = useState('');
+  const [browserMode, setBrowserMode] = useState<'cards' | 'table'>(() =>
+    accessibleProjects.length > 6 ? 'table' : 'cards'
+  );
+  const [browserCollapsed, setBrowserCollapsed] = useState(false);
 
-  // Project Creation / Template Modals
+  // Project Creation & Duplication Modals
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
-  const [loadStarterOnCreate, setLoadStarterOnCreate] = useState(true);
-  const [templateUseModal, setTemplateUseModal] = useState<Project | null>(null);
-  const [templateNewName, setTemplateNewName] = useState('');
+  const [duplicateModalProject, setDuplicateModalProject] = useState<Project | null>(null);
+  const [dupForm, setDupForm] = useState({
+    name: '',
+    startDate: new Date().toISOString().slice(0, 10),
+    dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+    status: 'Planning' as ProjectStatus,
+    durationDays: 30,
+  });
 
   // Task Tree State
   const [collapsedTaskIds, setCollapsedTaskIds] = useState<Set<string>>(new Set());
@@ -236,11 +269,28 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
 
   const filteredProjects = useMemo(() => {
     const pq = pmQuery.trim().toLowerCase();
-    return state.projects
-      .filter((p) => (showTemplatesTab ? p.isTemplate : !p.isTemplate))
+    const sq = projectQuery.trim().toLowerCase();
+    return accessibleProjects
       .filter((p) => (includeArchived ? true : !p.archived))
       .filter((p) => (typeFilter === 'all' ? true : (p.projectType ?? 'Implement') === typeFilter))
+      .filter((p) => (statusFilter === 'all' ? true : p.status === statusFilter))
       .filter((p) => (priorityFilter === 'all' ? true : p.priority === priorityFilter))
+      .filter((p) => {
+        if (!sq) return true;
+        const custName = state.customers.find((c) => c.id === p.customerId)?.name.toLowerCase() ?? '';
+        const vendName = state.vendors.find((v) => v.id === p.vendorId)?.name.toLowerCase() ?? '';
+        const prodName = state.products.find((pr) => pr.id === p.productId)?.name.toLowerCase() ?? '';
+        const pmMatch = p.pms.some(
+          (pm) => pm.name.toLowerCase().includes(sq) || (pm.role ?? '').toLowerCase().includes(sq)
+        );
+        return (
+          p.name.toLowerCase().includes(sq) ||
+          custName.includes(sq) ||
+          vendName.includes(sq) ||
+          prodName.includes(sq) ||
+          pmMatch
+        );
+      })
       .filter((p) => {
         if (!pq) return true;
         return p.pms.some(
@@ -252,17 +302,38 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       })
       .filter((p) => {
         if (!overdueOnly) return true;
-        return state.tasks.some((t) => t.projectId === p.id && isTaskOverdue(t));
+        return state.tasks.some((t) => t.projectId === p.id && !t.archived && isTaskOverdue(t));
       });
-  }, [state.projects, state.tasks, showTemplatesTab, includeArchived, typeFilter, priorityFilter, pmQuery, overdueOnly]);
+  }, [
+    accessibleProjects,
+    state.customers,
+    state.vendors,
+    state.products,
+    state.tasks,
+    includeArchived,
+    typeFilter,
+    statusFilter,
+    priorityFilter,
+    projectQuery,
+    pmQuery,
+    overdueOnly,
+  ]);
 
   const activeProject = useMemo(
     () =>
-      state.projects.find((p) => p.id === selectedProjectId) ??
+      accessibleProjects.find((p) => p.id === selectedProjectId) ??
       filteredProjects[0] ??
-      state.projects[0],
-    [state.projects, selectedProjectId, filteredProjects]
+      accessibleProjects[0],
+    [accessibleProjects, selectedProjectId, filteredProjects]
   );
+
+  useEffect(() => {
+    if (activeProject && activeProject.id !== selectedProjectId) {
+      setSelectedProjectId(activeProject.id);
+    } else if (!activeProject && selectedProjectId) {
+      setSelectedProjectId('');
+    }
+  }, [activeProject, selectedProjectId]);
 
   const activeProjectType: ProjectType = activeProject?.projectType ?? 'Implement';
   const availableTabs = useMemo(
@@ -323,6 +394,16 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       });
   }, [state.projectLogs, activeProject, activeLogType, logSearch, logStatusFilter]);
 
+  const totalProjectLogCount = useMemo(
+    () =>
+      activeProject
+        ? state.projectLogs.filter(
+            (l) => l.projectId === activeProject.id && l.projectType === activeProjectType
+          ).length
+        : 0,
+    [state.projectLogs, activeProject, activeProjectType]
+  );
+
   const projectTasks = useMemo(
     () =>
       activeProject
@@ -350,7 +431,6 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     const defaultVendorId = state.vendors[0]?.id ?? '';
     const defaultProductId = state.products.find((p) => p.vendorId === defaultVendorId)?.id ?? '';
     setEditingProject(null);
-    setLoadStarterOnCreate(true);
     setPForm({
       name: '',
       description: '',
@@ -766,6 +846,44 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     notify(`Exported ${activeLogType} log CSV`);
   };
 
+  const openDuplicateModal = (proj: Project) => {
+    const durationDays = Math.max(0, diffDaysInclusive(proj.startDate, proj.dueDate) - 1);
+    const today = new Date().toISOString().slice(0, 10);
+    setDuplicateModalProject(proj);
+    setDupForm({
+      name: `${proj.name} (Copy)`,
+      startDate: today,
+      dueDate: addDaysIso(today, durationDays),
+      status: 'Planning',
+      durationDays,
+    });
+  };
+
+  const handleDuplicateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editable || !duplicateModalProject || !dupForm.name.trim()) return;
+    if (dupForm.dueDate < dupForm.startDate) {
+      notify('Due date cannot be earlier than start date.', 'warning');
+      return;
+    }
+    const created = duplicateProject(duplicateModalProject.id, {
+      name: dupForm.name.trim(),
+      startDate: dupForm.startDate,
+      dueDate: dupForm.dueDate,
+      status: dupForm.status,
+    });
+    setDuplicateModalProject(null);
+    if (created) {
+      setSelectedProjectId(created.id);
+      setSubView(getTabsForProjectType(created.projectType ?? 'Implement')[0].id);
+      if (statusFilter !== 'all' && statusFilter !== created.status) {
+        setStatusFilter('all');
+      }
+      setLogSearch('');
+      setLogStatusFilter('all');
+    }
+  };
+
   const handleProjectSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editable || !pForm.name.trim()) return;
@@ -782,29 +900,25 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         memberIds: Array.from(new Set([...editingProject.memberIds, ...ecamUserIds])),
       });
     } else {
-      const created = createProject(
-        {
-          ...pForm,
-          pms: cleanedPms,
-          ownerId: currentUser.id,
-          memberIds: Array.from(new Set([currentUser.id, ...ecamUserIds])),
-          archived: false,
-          isTemplate: false,
-          visibleColumns: [
-            'status',
-            'priority',
-            'assignee',
-            'startDate',
-            'dueDate',
-            'dependencies',
-            'attachments',
-          ],
-        },
-        { loadStarterTemplate: loadStarterOnCreate }
-      );
+      const created = createProject({
+        ...pForm,
+        pms: cleanedPms,
+        ownerId: currentUser.id,
+        memberIds: Array.from(new Set([currentUser.id, ...ecamUserIds])),
+        archived: false,
+        isTemplate: false,
+        visibleColumns: [
+          'status',
+          'priority',
+          'assignee',
+          'startDate',
+          'dueDate',
+          'dependencies',
+          'attachments',
+        ],
+      });
       setSelectedProjectId(created.id);
       setSubView(getTabsForProjectType(created.projectType ?? 'Implement')[0].id);
-      setShowTemplatesTab(false);
     }
     setProjectModalOpen(false);
   };
@@ -860,29 +974,26 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       {/* Top Project Filter & Preset Bar */}
       <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-zinc-900 rounded-lg">
-            <button
-              type="button"
-              onClick={() => setShowTemplatesTab(false)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                !showTemplatesTab
-                  ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-sm'
-                  : 'text-neutral-600 dark:text-neutral-400'
-              }`}
-            >
-              Projects ({state.projects.filter((p) => !p.isTemplate).length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowTemplatesTab(true)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                showTemplatesTab
-                  ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-sm'
-                  : 'text-neutral-600 dark:text-neutral-400'
-              }`}
-            >
-              Templates ({state.projects.filter((p) => p.isTemplate).length})
-            </button>
+          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
+            <div className="flex items-center gap-2 pr-2">
+              <span className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 whitespace-nowrap">
+                {isAdmin ? 'All Projects' : 'My Projects'}
+              </span>
+              <span className="text-xs font-mono-tabular text-neutral-500 dark:text-neutral-400">
+                ({accessibleProjects.length})
+              </span>
+            </div>
+
+            <div className="relative flex-1 min-w-[200px] max-w-xs">
+              <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={projectQuery}
+                onChange={(e) => setProjectQuery(e.target.value)}
+                placeholder="Search name, customer, product..."
+                className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black pl-8 pr-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -895,6 +1006,18 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               <option value="Presales">Presales</option>
               <option value="Implement">Implement</option>
               <option value="Support">Support</option>
+            </select>
+
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as ProjectStatus | 'all')}
+              className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+            >
+              <option value="all">All Statuses</option>
+              <option value="Planning">Planning</option>
+              <option value="Active">Active</option>
+              <option value="On Hold">On Hold</option>
+              <option value="Completed">Completed</option>
             </select>
 
             <select
@@ -1044,89 +1167,342 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         </div>
       </div>
 
-      {/* Horizontal Project Selector Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
-        {filteredProjects.map((proj) => {
-          const isSelected = activeProject?.id === proj.id;
-          const cust = state.customers.find((c) => c.id === proj.customerId);
-          const prod = state.products.find((pr) => pr.id === proj.productId);
-          const pTasks = state.tasks.filter((t) => t.projectId === proj.id && !t.archived);
-          const doneCount = pTasks.filter((t) => t.status === 'done').length;
-          return (
-            <div
-              key={proj.id}
-              onClick={() => {
-                setSelectedProjectId(proj.id);
-                setSubView(getTabsForProjectType(proj.projectType ?? 'Implement')[0].id);
-                setLogSearch('');
-                setLogStatusFilter('all');
-              }}
-              className={`rounded-xl border p-4 cursor-pointer transition-colors ${
-                isSelected
-                  ? 'border-sky-600 dark:border-sky-500 bg-sky-50/40 dark:bg-sky-500/10'
-                  : 'border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] hover:border-neutral-300 dark:hover:border-zinc-700'
-              }`}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                    {cust?.name ?? 'Internal'} · {prod?.name ?? 'General'} · {proj.projectType ?? 'Implement'}
-                    {proj.archived && ' · Archived'}
-                  </div>
-                  <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate mt-0.5">
-                    {proj.name}
-                  </h3>
-                </div>
-                <PriorityBadge priority={proj.priority} />
-              </div>
-
-              <div className="mt-3 flex items-center justify-between gap-2 text-xs">
-                <ProjectStatusBadge status={proj.status} />
-                <span className="font-mono-tabular text-neutral-500 dark:text-neutral-400">
-                  {doneCount}/{pTasks.length} tasks · Due {proj.dueDate}
-                </span>
-              </div>
-
-              {proj.isTemplate && editable && (
-                <div className="mt-3 pt-2.5 border-t border-neutral-100 dark:border-zinc-800 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setTemplateUseModal(proj);
-                      setTemplateNewName(`${proj.name.replace(' (Template)', '')} — Client Deployment`);
-                    }}
-                    className="px-2.5 py-1 rounded-md bg-sky-600 text-white text-xs font-medium hover:bg-sky-700"
-                  >
-                    Use Template
-                  </button>
-                </div>
+      {/* Project Browser Controls & Scalable Selector (Cards / Compact List) */}
+      {accessibleProjects.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="text-xs text-neutral-500 dark:text-neutral-400 flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className="font-mono-tabular">
+                Showing {filteredProjects.length} of {accessibleProjects.length} project
+                {accessibleProjects.length === 1 ? '' : 's'}
+              </span>
+              {activeProject && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate max-w-md text-neutral-700 dark:text-neutral-300">
+                    Active: <strong className="font-medium">{activeProject.name}</strong>
+                  </span>
+                </>
               )}
             </div>
-          );
-        })}
 
-        {filteredProjects.length === 0 && (
-          <div className="col-span-full rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-10 text-center space-y-3">
-            <FolderKanban className="h-9 w-9 text-neutral-300 dark:text-zinc-700 mx-auto" />
-            <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-              {state.projects.length === 0
-                ? 'No projects created yet'
-                : 'No projects match the current filter criteria'}
-            </div>
-            {state.projects.length === 0 && editable && (
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-0.5 p-0.5 bg-neutral-100 dark:bg-zinc-900 rounded-lg border border-neutral-200/70 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBrowserMode('cards');
+                    setBrowserCollapsed(false);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    browserMode === 'cards'
+                      ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-xs'
+                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
+                  }`}
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  <span>Cards</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBrowserMode('table');
+                    setBrowserCollapsed(false);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    browserMode === 'table'
+                      ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-xs'
+                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
+                  }`}
+                >
+                  <List className="h-3.5 w-3.5" />
+                  <span>Compact List</span>
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={openCreateProjectModal}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
+                onClick={() => setBrowserCollapsed((v) => !v)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-zinc-900 whitespace-nowrap"
               >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Create Your First Project</span>
+                {browserCollapsed ? (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" />
+                    <span>Show List</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" />
+                    <span>Collapse</span>
+                  </>
+                )}
               </button>
-            )}
+            </div>
           </div>
-        )}
-      </div>
+
+          {!browserCollapsed && (
+            <>
+              {filteredProjects.length === 0 ? (
+                <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-8 text-center space-y-2.5">
+                  <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
+                    No projects match the current filter criteria
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProjectQuery('');
+                      setTypeFilter('all');
+                      setStatusFilter('all');
+                      setPriorityFilter('all');
+                      setPmQuery('');
+                      setOverdueOnly(false);
+                    }}
+                    className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                  >
+                    Reset all filters
+                  </button>
+                </div>
+              ) : browserMode === 'table' ? (
+                <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] overflow-hidden">
+                  <div className="max-h-[340px] overflow-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="sticky top-0 z-10 bg-neutral-50 dark:bg-zinc-950 border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                        <tr>
+                          <th className="py-2.5 px-4">Project</th>
+                          <th className="py-2.5 px-3">Customer · Product</th>
+                          <th className="py-2.5 px-3">Type</th>
+                          <th className="py-2.5 px-3">Status</th>
+                          <th className="py-2.5 px-3">Priority</th>
+                          <th className="py-2.5 px-3">Progress</th>
+                          <th className="py-2.5 px-3">Due Date</th>
+                          {editable && <th className="py-2.5 px-4 text-right">Duplicate</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800/80 text-xs">
+                        {filteredProjects.map((proj) => {
+                          const isSelected = activeProject?.id === proj.id;
+                          const cust = state.customers.find((c) => c.id === proj.customerId);
+                          const prod = state.products.find((pr) => pr.id === proj.productId);
+                          const pTasks = state.tasks.filter((t) => t.projectId === proj.id && !t.archived);
+                          const doneCount = pTasks.filter((t) => t.status === 'done').length;
+                          const pct = pTasks.length > 0 ? Math.round((doneCount / pTasks.length) * 100) : 0;
+                          const supportLogs =
+                            proj.projectType === 'Support' && pTasks.length === 0
+                              ? state.projectLogs.filter(
+                                  (l) => l.projectId === proj.id && l.projectType === 'Support'
+                                )
+                              : [];
+                          const openLogs = supportLogs.filter(
+                            (l) => l.supportStatus === 'Open' || l.supportStatus === 'In Progress' || !l.supportStatus
+                          ).length;
+                          const closedLogs = supportLogs.filter(
+                            (l) => l.supportStatus === 'Resolved' || l.supportStatus === 'Closed'
+                          ).length;
+
+                          return (
+                            <tr
+                              key={proj.id}
+                              onClick={() => {
+                                setSelectedProjectId(proj.id);
+                                setSubView(getTabsForProjectType(proj.projectType ?? 'Implement')[0].id);
+                                setLogSearch('');
+                                setLogStatusFilter('all');
+                              }}
+                              className={`h-10 cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-sky-50/70 dark:bg-sky-500/10'
+                                  : 'hover:bg-neutral-50 dark:hover:bg-zinc-900/50'
+                              }`}
+                            >
+                              <td className="py-2 px-4 font-medium text-neutral-900 dark:text-neutral-100 max-w-[260px]">
+                                <div className="truncate">
+                                  {proj.name}
+                                  {proj.archived && (
+                                    <span className="ml-1.5 text-[11px] font-normal text-neutral-400">
+                                      (Archived)
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 text-neutral-600 dark:text-neutral-400 max-w-[220px]">
+                                <div className="truncate">
+                                  {cust?.name ?? 'Internal'} · {prod?.name ?? 'General'}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 text-neutral-600 dark:text-neutral-300 whitespace-nowrap">
+                                {proj.projectType ?? 'Implement'}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <ProjectStatusBadge status={proj.status} />
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <PriorityBadge priority={proj.priority} />
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap font-mono-tabular text-neutral-600 dark:text-neutral-400">
+                                {pTasks.length > 0 ? (
+                                  <div className="flex items-center gap-2">
+                                    <span>
+                                      {doneCount}/{pTasks.length} done
+                                    </span>
+                                    <div className="w-14 h-1.5 rounded-full bg-neutral-200 dark:bg-zinc-800 overflow-hidden">
+                                      <div
+                                        className="h-full bg-sky-600 dark:bg-sky-500"
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                ) : proj.projectType === 'Support' && supportLogs.length > 0 ? (
+                                  <span>
+                                    {openLogs} open · {closedLogs} resolved
+                                  </span>
+                                ) : (
+                                  <span className="text-neutral-400">No tasks</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 whitespace-nowrap font-mono-tabular text-neutral-600 dark:text-neutral-400">
+                                {proj.dueDate}
+                              </td>
+                              {editable && (
+                                <td className="py-2 px-4 text-right whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    title={`Duplicate ${proj.name}`}
+                                    aria-label={`Duplicate ${proj.name}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openDuplicateModal(proj);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 dark:border-zinc-800 hover:bg-neutral-100 dark:hover:bg-zinc-800 text-neutral-700 dark:text-neutral-200"
+                                  >
+                                    <Copy className="h-3 w-3" />
+                                    <span>Duplicate</span>
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : (
+                <div className="max-h-[380px] overflow-y-auto pr-1 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  {filteredProjects.map((proj) => {
+                    const isSelected = activeProject?.id === proj.id;
+                    const cust = state.customers.find((c) => c.id === proj.customerId);
+                    const prod = state.products.find((pr) => pr.id === proj.productId);
+                    const pTasks = state.tasks.filter((t) => t.projectId === proj.id && !t.archived);
+                    const doneCount = pTasks.filter((t) => t.status === 'done').length;
+                    const pct = pTasks.length > 0 ? Math.round((doneCount / pTasks.length) * 100) : 0;
+                    const supportLogs =
+                      proj.projectType === 'Support' && pTasks.length === 0
+                        ? state.projectLogs.filter(
+                            (l) => l.projectId === proj.id && l.projectType === 'Support'
+                          )
+                        : [];
+                    const openLogs = supportLogs.filter(
+                      (l) => l.supportStatus === 'Open' || l.supportStatus === 'In Progress' || !l.supportStatus
+                    ).length;
+                    const closedLogs = supportLogs.filter(
+                      (l) => l.supportStatus === 'Resolved' || l.supportStatus === 'Closed'
+                    ).length;
+
+                    return (
+                      <div
+                        key={proj.id}
+                        onClick={() => {
+                          setSelectedProjectId(proj.id);
+                          setSubView(getTabsForProjectType(proj.projectType ?? 'Implement')[0].id);
+                          setLogSearch('');
+                          setLogStatusFilter('all');
+                        }}
+                        className={`rounded-xl border p-3.5 cursor-pointer transition-colors space-y-2.5 ${
+                          isSelected
+                            ? 'border-sky-600 dark:border-sky-500 bg-sky-50/40 dark:bg-sky-500/10'
+                            : 'border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] hover:border-neutral-300 dark:hover:border-zinc-700'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                              {cust?.name ?? 'Internal'} · {prod?.name ?? 'General'} · {proj.projectType ?? 'Implement'}
+                              {proj.archived && ' · Archived'}
+                            </div>
+                            <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate mt-0.5">
+                              {proj.name}
+                            </h3>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <PriorityBadge priority={proj.priority} />
+                            {editable && (
+                              <button
+                                type="button"
+                                title={`Duplicate ${proj.name}`}
+                                aria-label={`Duplicate ${proj.name}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDuplicateModal(proj);
+                                }}
+                                className="p-1 rounded-md text-neutral-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-neutral-100 dark:hover:bg-zinc-800"
+                              >
+                                <Copy className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <ProjectStatusBadge status={proj.status} />
+                          <span className="font-mono-tabular text-neutral-500 dark:text-neutral-400">
+                            {pTasks.length > 0
+                              ? `${doneCount}/${pTasks.length} done`
+                              : proj.projectType === 'Support' && supportLogs.length > 0
+                              ? `${openLogs} open · ${closedLogs} resolved`
+                              : 'No tasks'}
+                            {' · Due '}
+                            {proj.dueDate}
+                          </span>
+                        </div>
+
+                        {pTasks.length > 0 && (
+                          <div className="h-1 w-full rounded-full bg-neutral-200/80 dark:bg-zinc-800 overflow-hidden">
+                            <div
+                              className="h-full bg-sky-600 dark:bg-sky-500 transition-all"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {accessibleProjects.length === 0 && (
+        <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-10 text-center space-y-3">
+          <FolderKanban className="h-9 w-9 text-neutral-300 dark:text-zinc-700 mx-auto" />
+          <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
+            {isAdmin
+              ? 'No projects created yet'
+              : 'No projects created by you or assigned to you as a stakeholder yet'}
+          </div>
+          {editable && (
+            <button
+              type="button"
+              onClick={openCreateProjectModal}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Create Your First Project</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Selected Project Workspace */}
       {activeProject && (
@@ -1216,11 +1592,11 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   <>
                     <button
                       type="button"
-                      onClick={() => saveProjectAsTemplate(activeProject.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-zinc-900"
+                      onClick={() => openDuplicateModal(activeProject)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-zinc-900 whitespace-nowrap"
                     >
                       <Copy className="h-3.5 w-3.5" />
-                      <span>Save as Template</span>
+                      <span>Duplicate</span>
                     </button>
                     <button
                       type="button"
@@ -1247,29 +1623,42 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
             {/* Sub-View Tabs (Scoped by Project Type) */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-neutral-100 dark:border-zinc-800">
               <div className="flex flex-wrap items-center gap-1 p-1 bg-neutral-100 dark:bg-zinc-900 rounded-lg">
-                {availableTabs.map(({ id, label, Icon }) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => {
-                      setSubView(id);
-                      setLogSearch('');
-                      setLogStatusFilter('all');
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                      effectiveSubView === id
-                        ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-sm'
-                        : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{label}</span>
-                  </button>
-                ))}
+                {availableTabs.map(({ id, label, Icon }) => {
+                  const tabCount =
+                    id === 'list' || id === 'ms-project'
+                      ? projectTasks.length
+                      : id === 'support-log' || id === 'presales-log' || id === 'implement-log'
+                      ? totalProjectLogCount
+                      : 0;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        setSubView(id);
+                        setLogSearch('');
+                        setLogStatusFilter('all');
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                        effectiveSubView === id
+                          ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-sm'
+                          : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{label}</span>
+                      {tabCount > 0 && (
+                        <span className="font-mono-tabular text-[11px] text-neutral-500 dark:text-neutral-400">
+                          ({tabCount})
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="flex items-center gap-2">
-                {editable && activeProjectType !== 'Support' && (
+                {editable && (effectiveSubView === 'list' || effectiveSubView === 'ms-project') && (
                   <ExcelImportActions
                     compact
                     templateTitle="Download Tasks Excel Template (.xlsx)"
@@ -1384,16 +1773,40 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                         {task.dueDate}
                       </span>
                       <PriorityBadge priority={task.priority} />
-                      <TaskStatusBadge status={task.status} />
-                      {editable && (
-                        <button
-                          type="button"
-                          onClick={() => duplicateTask(task.id)}
-                          title="Duplicate task subtree"
-                          className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                      {editable ? (
+                        <select
+                          value={task.status}
+                          aria-label={`Status for ${task.title}`}
+                          onChange={(e) => updateTask(task.id, { status: e.target.value as TaskStatus })}
+                          className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-2 py-1 text-xs text-neutral-800 dark:text-neutral-200"
                         >
-                          <Copy className="h-3.5 w-3.5" />
-                        </button>
+                          <option value="todo">To Do</option>
+                          <option value="in progress">In Progress</option>
+                          <option value="done">Done</option>
+                          <option value="blocked">Blocked</option>
+                        </select>
+                      ) : (
+                        <TaskStatusBadge status={task.status} />
+                      )}
+                      {editable && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => duplicateTask(task.id)}
+                            title="Duplicate task subtree"
+                            className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteTask(task.id)}
+                            title="Delete task"
+                            className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>
@@ -2322,20 +2735,6 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 </div>
               </div>
 
-              {!editingProject && (
-                <label className="flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-3 py-2.5 text-xs text-neutral-700 dark:text-neutral-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={loadStarterOnCreate}
-                    onChange={(e) => setLoadStarterOnCreate(e.target.checked)}
-                    className="accent-sky-600"
-                  />
-                  <span>
-                    Auto-load starter task structure for <strong>{pForm.projectType}</strong> project
-                  </span>
-                </label>
-              )}
-
               <div className="pt-4 border-t border-neutral-200 dark:border-zinc-800 flex items-center justify-between gap-2">
                 {editingProject ? (
                   <button
@@ -2373,47 +2772,128 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         </div>
       )}
 
-      {/* Instantiate From Template Modal */}
-      {templateUseModal && (
+      {/* Duplicate Project Modal */}
+      {duplicateModalProject && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-black/65" onClick={() => setTemplateUseModal(null)} />
-          <div className="relative z-10 w-full max-w-md rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-6 shadow-2xl space-y-4">
-            <h3 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
-              Create Project from Template
-            </h3>
-            <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              Clones all task trees and predecessor links from <strong>{templateUseModal.name}</strong>.
-            </p>
-            <input
-              type="text"
-              value={templateNewName}
-              onChange={(e) => setTemplateNewName(e.target.value)}
-              className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-            />
-            <div className="flex justify-end gap-2">
+          <div className="fixed inset-0 bg-black/65" onClick={() => setDuplicateModalProject(null)} />
+          <div className="relative z-10 w-full max-w-lg rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shadow-2xl">
+            <div className="px-6 py-4 border-b border-neutral-200 dark:border-zinc-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
+                  Duplicate Project
+                </h3>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                  Source: {duplicateModalProject.name} ({duplicateModalProject.projectType ?? 'Implement'})
+                </p>
+              </div>
               <button
                 type="button"
-                onClick={() => setTemplateUseModal(null)}
-                className="px-4 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-300"
+                onClick={() => setDuplicateModalProject(null)}
+                className="text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                aria-label="Close duplicate modal"
               >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const created = createProjectFromTemplate(templateUseModal.id, templateNewName);
-                  setTemplateUseModal(null);
-                  setShowTemplatesTab(false);
-                  if (created) {
-                    setSelectedProjectId(created.id);
-                    setSubView(getTabsForProjectType(created.projectType ?? 'Implement')[0].id);
-                  }
-                }}
-                className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
-              >
-                Launch Project
+                <X className="h-4 w-4" />
               </button>
             </div>
+
+            <form onSubmit={handleDuplicateSubmit} className="p-6 space-y-4 text-sm">
+              <div>
+                <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                  New Project Name <span className="text-red-500">*</span>
+                </label>
+                <input
+                  required
+                  type="text"
+                  value={dupForm.name}
+                  onChange={(e) => setDupForm((prev) => ({ ...prev, name: e.target.value }))}
+                  className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                    Start Date
+                  </label>
+                  <input
+                    required
+                    type="date"
+                    value={dupForm.startDate}
+                    onChange={(e) => {
+                      const nextStart = e.target.value;
+                      setDupForm((prev) => ({
+                        ...prev,
+                        startDate: nextStart,
+                        dueDate: nextStart ? addDaysIso(nextStart, prev.durationDays) : prev.dueDate,
+                      }));
+                    }}
+                    className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                    Due Date
+                  </label>
+                  <input
+                    required
+                    type="date"
+                    value={dupForm.dueDate}
+                    onChange={(e) => setDupForm((prev) => ({ ...prev, dueDate: e.target.value }))}
+                    className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                    Initial Status
+                  </label>
+                  <select
+                    value={dupForm.status}
+                    onChange={(e) =>
+                      setDupForm((prev) => ({ ...prev, status: e.target.value as ProjectStatus }))
+                    }
+                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+                  >
+                    <option value="Planning">Planning</option>
+                    <option value="Active">Active</option>
+                    <option value="On Hold">On Hold</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-3.5 py-2.5 text-xs text-neutral-600 dark:text-neutral-400 space-y-1">
+                <p>
+                  Copies{' '}
+                  <strong className="font-mono-tabular text-neutral-900 dark:text-neutral-100">
+                    {state.tasks.filter((t) => t.projectId === duplicateModalProject.id && !t.archived).length}
+                  </strong>{' '}
+                  task(s) reset to <strong className="text-neutral-900 dark:text-neutral-100">todo</strong> and{' '}
+                  <strong className="font-mono-tabular text-neutral-900 dark:text-neutral-100">
+                    {duplicateModalProject.pms.length}
+                  </strong>{' '}
+                  stakeholder role(s), with task dates shifted to match the new start date.
+                </p>
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-500">
+                  Status updates and project activity logs are not copied.
+                </p>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-neutral-200 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setDuplicateModalProject(null)}
+                  className="px-4 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>Create Duplicate</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

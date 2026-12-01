@@ -1,6 +1,5 @@
 import { AppState } from '../types';
 import { createPermissions } from '../utils/rbac';
-import { STARTER_TEMPLATE_PROJECTS, STARTER_TEMPLATE_TASKS } from './projectTemplates';
 
 export const LEGACY_DEFAULT_CERT_BG = '/src/assets/images/default_certificate_bg_1795751525641.jpg';
 export const DEFAULT_CERT_BG = '/assets/aistudio/e58773ea-ed64-4b1f-b37d-5e8b3ab628fa-1781836834703-Untitled-1_8bf1ade6.jpg';
@@ -27,7 +26,7 @@ export const SEED_STATE: AppState = {
     {
       id: 'role-pm',
       name: 'Project Manager',
-      description: 'Manages projects, recursive task trees, Gantt dependencies, templates, and project configuration.',
+      description: 'Manages projects, recursive task trees, Gantt dependencies, and project configuration.',
       isSystem: true,
       permissions: createPermissions({
         dashboard: 'view',
@@ -248,7 +247,6 @@ export const SEED_STATE: AppState = {
       isTemplate: false, description: 'Upgrading internal department operations, LMS certification, and automated Excel reporting.',
       visibleColumns: ['status', 'priority', 'assignee', 'startDate', 'dueDate'],
     },
-    ...STARTER_TEMPLATE_PROJECTS,
   ],
   tasks: [
     {
@@ -265,7 +263,6 @@ export const SEED_STATE: AppState = {
       updatedAt: '2026-11-20T10:00:00.000Z', assigneeId: 'usr-eng', attachments: [],
       description: 'Add robust multi-format spreadsheet importers and certificate PDF exports.', predecessorIds: ['task-1'],
     },
-    ...STARTER_TEMPLATE_TASKS,
   ],
   projectUpdates: [],
   projectLogs: [],

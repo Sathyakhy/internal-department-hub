@@ -27,20 +27,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const overdueCount = useMemo(() => myTasks.filter((t) => isTaskOverdue(t)).length, [myTasks]);
 
+  const isAdmin = currentUser.roleIds.includes('role-admin');
+
   const myProjectIds = useMemo(() => {
     const ids = new Set<string>();
+    const userNameLower = currentUser.fullName.trim().toLowerCase();
     for (const p of state.projects) {
       if (p.isTemplate || p.archived) continue;
+      if (isAdmin) {
+        ids.add(p.id);
+        continue;
+      }
       const isOwner = p.ownerId === currentUser.id;
-      const isPM = p.pms.some((pm) => pm.userId === currentUser.id);
-      const isMember = p.memberIds.includes(currentUser.id);
-      const hasTask = state.tasks.some((t) => t.projectId === p.id && t.assigneeId === currentUser.id);
-      if (isOwner || isPM || isMember || hasTask) {
+      const isStakeholder = p.pms.some(
+        (pm) =>
+          pm.userId === currentUser.id ||
+          (pm.category === 'Internal (eCam)' && pm.name.trim().toLowerCase() === userNameLower)
+      );
+      if (isOwner || isStakeholder) {
         ids.add(p.id);
       }
     }
     return ids;
-  }, [state.projects, state.tasks, currentUser.id]);
+  }, [state.projects, currentUser.id, currentUser.fullName, isAdmin]);
 
   const recentProjectActivity = useMemo(() => {
     const taskEvents = state.tasks
