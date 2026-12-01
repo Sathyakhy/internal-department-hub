@@ -62,7 +62,11 @@ export const ProjectConfigView: React.FC = () => {
 
   const openCreate = () => {
     setEditingId(null);
-    setForm({ name: '', secondary: '', tertiary: '' });
+    setForm({
+      name: '',
+      secondary: tab === 'products' ? state.vendors[0]?.id ?? '' : '',
+      tertiary: '',
+    });
     setModalContacts([]);
     setModalContactDraft(EMPTY_CONTACT_DRAFT);
     setModalOpen(true);
@@ -144,9 +148,13 @@ export const ProjectConfigView: React.FC = () => {
       };
       editingId ? updateVendor(editingId, payload) : createVendor(payload);
     } else {
+      if (!form.secondary) {
+        notify('Please link this product to a Vendor.', 'warning');
+        return;
+      }
       const payload = {
         name: form.name.trim(),
-        code: form.secondary.trim(),
+        vendorId: form.secondary,
         description: form.tertiary.trim(),
       };
       editingId ? updateProduct(editingId, payload) : createProduct(payload);
@@ -230,9 +238,9 @@ export const ProjectConfigView: React.FC = () => {
     },
     products: {
       title: 'Products',
-      sLabel: 'Product Code',
+      sLabel: 'Vendor',
       tLabel: 'Description',
-      sHeader: 'Product Code',
+      sHeader: 'Vendor',
       tHeader: 'Description',
       Icon: Package,
     },
@@ -301,8 +309,16 @@ export const ProjectConfigView: React.FC = () => {
                 } else {
                   downloadExcelTemplate('products-import-template.xlsx', 'Products', [
                     { header: 'Name', example: 'Fleet Core Suite', width: 24 },
-                    { header: 'Product Code', example: 'FCS-01', width: 16 },
-                    { header: 'Description', example: 'Primary telemetry & fleet management platform', width: 40 },
+                    {
+                      header: 'Vendor',
+                      example: state.vendors[0]?.name ?? 'Cloud Infrastructure Provider',
+                      width: 28,
+                    },
+                    {
+                      header: 'Description',
+                      example: 'Primary telemetry & fleet management platform',
+                      width: 40,
+                    },
                   ]);
                 }
               }}
@@ -432,33 +448,38 @@ export const ProjectConfigView: React.FC = () => {
               })}
 
             {tab === 'products' &&
-              state.products.map((p) => (
-                <tr key={p.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
-                  <td className="py-3 px-4 font-medium text-neutral-900 dark:text-neutral-100">{p.name}</td>
-                  <td className="py-3 px-4 text-xs font-mono-tabular text-sky-600 dark:text-sky-400">{p.code}</td>
-                  <td className="py-3 px-4 text-xs text-neutral-600 dark:text-neutral-400">{p.description}</td>
-                  {editable && (
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(p.id, p.name, p.code, p.description)}
-                        className="p-1.5 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                        aria-label={`Edit ${p.name}`}
-                      >
-                        <Edit2 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => deleteProduct(p.id)}
-                        className="p-1.5 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
-                        aria-label={`Delete ${p.name}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+              state.products.map((p) => {
+                const vendorName = state.vendors.find((v) => v.id === p.vendorId)?.name;
+                return (
+                  <tr key={p.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
+                    <td className="py-3 px-4 font-medium text-neutral-900 dark:text-neutral-100">{p.name}</td>
+                    <td className="py-3 px-4 text-xs text-neutral-700 dark:text-neutral-300">
+                      {vendorName || <span className="text-amber-600 dark:text-amber-400">Vendor required</span>}
                     </td>
-                  )}
-                </tr>
-              ))}
+                    <td className="py-3 px-4 text-xs text-neutral-600 dark:text-neutral-400">{p.description}</td>
+                    {editable && (
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(p.id, p.name, p.vendorId, p.description)}
+                          className="p-1.5 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                          aria-label={`Edit ${p.name}`}
+                        >
+                          <Edit2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteProduct(p.id)}
+                          className="p-1.5 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                          aria-label={`Delete ${p.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
 
             {isEmpty && (
               <tr>
@@ -510,19 +531,39 @@ export const ProjectConfigView: React.FC = () => {
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
-                    {labels.sLabel}
+                    {labels.sLabel} {tab === 'products' && <span className="text-red-500">*</span>}
                   </label>
-                  <input
-                    required={tab === 'products'}
-                    type="text"
-                    value={form.secondary}
-                    onChange={(e) => setForm({ ...form, secondary: e.target.value })}
-                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-                  />
+                  {tab === 'products' ? (
+                    <select
+                      required
+                      value={form.secondary}
+                      onChange={(e) => setForm({ ...form, secondary: e.target.value })}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                    >
+                      <option value="">Select a vendor...</option>
+                      {state.vendors.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={form.secondary}
+                      onChange={(e) => setForm({ ...form, secondary: e.target.value })}
+                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                    />
+                  )}
+                  {tab === 'products' && state.vendors.length === 0 && (
+                    <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                      Add a Vendor in the Vendors tab first.
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
-                    {labels.tLabel}
+                    {labels.tLabel} {tab === 'products' && <span className="text-red-500">*</span>}
                   </label>
                   <input
                     required={tab === 'products'}

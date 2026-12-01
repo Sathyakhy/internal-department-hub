@@ -126,7 +126,7 @@ export interface VendorEntity {
 export interface ProductEntity {
   id: string;
   name: string;
-  code: string;
+  vendorId: string;
   description: string;
 }
 

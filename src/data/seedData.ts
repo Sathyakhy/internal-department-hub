@@ -232,7 +232,14 @@ export const SEED_STATE: AppState = {
       ],
     },
   ],
-  products: [{ id: 'prod-1', name: 'Department OS Platform', code: 'DOS-v2', description: 'Unified internal department operating system.' }],
+  products: [
+    {
+      id: 'prod-1',
+      name: 'Department OS Platform',
+      vendorId: 'vend-1',
+      description: 'Unified internal department operating system.',
+    },
+  ],
   projects: [
     {
       id: 'proj-1', projectType: 'Implement', pms: [], name: 'Core Department OS Modernization', status: 'Active', dueDate: '2026-12-31',

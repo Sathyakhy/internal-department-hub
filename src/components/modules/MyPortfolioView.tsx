@@ -79,7 +79,8 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
   const [selectedUserId, setSelectedUserId] = useState<string>(currentUser.id);
   const [activeTab, setActiveTab] = useState<PortfolioTab>('on-hand');
 
-  // Project Tasks filters
+  // Project Tasks & Assigned Projects filters
+  const [assignedRoleFilter, setAssignedRoleFilter] = useState<string>('all');
   const [taskProjectFilter, setTaskProjectFilter] = useState<string>('all');
   const [taskStatusFilter, setTaskStatusFilter] = useState<TaskStatus | 'all'>('all');
   const [taskQuery, setTaskQuery] = useState<string>('');
@@ -147,9 +148,10 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
     }
   }, [selectableUsers, selectedUserId, currentUser.id]);
 
-  // Reset project task filter when switching employee
+  // Reset project & role filters when switching employee
   useEffect(() => {
     setTaskProjectFilter('all');
+    setAssignedRoleFilter('all');
   }, [selectedUserId]);
 
   const viewedUser = useMemo(
@@ -195,7 +197,7 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
     [state.tasks, viewedUser.id]
   );
 
-  // Projects linked to viewed user (owner, PM, team member, or task assignee)
+  // Projects linked to viewed user (owner, Internal eCam stakeholder, team member, or task assignee)
   const assignedProjects = useMemo(() => {
     const projectIdsFromTasks = new Set(userTasks.map((t) => t.projectId));
     return state.projects
@@ -204,7 +206,7 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
         (p) =>
           p.ownerId === viewedUser.id ||
           p.memberIds.includes(viewedUser.id) ||
-          p.pms.some((pm) => pm.userId === viewedUser.id) ||
+          p.pms.some((pm) => pm.category === 'Internal (eCam)' && pm.userId === viewedUser.id) ||
           projectIdsFromTasks.has(p.id)
       )
       .sort((a, b) => {
@@ -213,6 +215,44 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
         return a.dueDate.localeCompare(b.dueDate);
       });
   }, [state.projects, userTasks, viewedUser.id]);
+
+  const getProjectUserRoles = (project: (typeof assignedProjects)[number], userId: string): string[] => {
+    const stakeholderRoles = Array.from(
+      new Set(
+        project.pms
+          .filter((pm) => pm.category === 'Internal (eCam)' && pm.userId === userId)
+          .map((pm) => pm.role?.trim() || 'Project Manager')
+      )
+    );
+    if (stakeholderRoles.length > 0) return stakeholderRoles;
+    if (project.ownerId === userId) return ['Project Owner'];
+    if (project.memberIds.includes(userId)) return ['Team Member'];
+    return ['Task Assignee'];
+  };
+
+  const assignedProjectEntries = useMemo(
+    () =>
+      assignedProjects.map((project) => ({
+        project,
+        roles: getProjectUserRoles(project, viewedUser.id),
+      })),
+    [assignedProjects, viewedUser.id]
+  );
+
+  const availableProjectRoles = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of assignedProjectEntries) {
+      for (const role of entry.roles) {
+        counts.set(role, (counts.get(role) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [assignedProjectEntries]);
+
+  const filteredAssignedProjects = useMemo(() => {
+    if (assignedRoleFilter === 'all') return assignedProjectEntries;
+    return assignedProjectEntries.filter((entry) => entry.roles.includes(assignedRoleFilter));
+  }, [assignedProjectEntries, assignedRoleFilter]);
 
   const activeProjectsCount = useMemo(
     () => assignedProjects.filter((p) => p.status !== 'Completed').length,
@@ -752,6 +792,7 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                 {userHoldings.map((holding) => {
                   const product = state.products.find((p) => p.id === holding.productId);
+                  const vendor = product ? state.vendors.find((v) => v.id === product.vendorId) : undefined;
                   const isHandedOver = holding.status === 'Handed Over';
                   return (
                     <div
@@ -766,8 +807,8 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
                             <div className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate">
                               {product?.name ?? 'Archived Product'}
                             </div>
-                            <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 font-mono-tabular">
-                              {product?.code ? `${product.code} · ` : ''}
+                            <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                              {vendor ? `${vendor.name} · ` : ''}
                               {holding.role}
                             </div>
                           </div>
@@ -836,27 +877,45 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
                   Assigned Projects
                 </h3>
                 <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                  Projects where {isInspectingTeamMember ? viewedUser.fullName : 'you'} lead, collaborate, or hold assigned tasks · Click a project to view its tasks
+                  Projects where {isInspectingTeamMember ? viewedUser.fullName : 'you'} hold a stakeholder role or assigned tasks · Click a project to view its tasks
                 </p>
               </div>
+
+              {assignedProjectEntries.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="portfolio-project-role-filter"
+                    className="text-xs font-medium text-neutral-500 dark:text-neutral-400 whitespace-nowrap"
+                  >
+                    Stakeholder Role:
+                  </label>
+                  <select
+                    id="portfolio-project-role-filter"
+                    value={assignedRoleFilter}
+                    onChange={(e) => setAssignedRoleFilter(e.target.value)}
+                    className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-3 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                  >
+                    <option value="all">All Roles ({assignedProjectEntries.length})</option>
+                    {availableProjectRoles.map(([roleName, count]) => (
+                      <option key={roleName} value={roleName}>
+                        {roleName} ({count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
-            {assignedProjects.length > 0 ? (
+            {filteredAssignedProjects.length > 0 ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {assignedProjects.map((project) => {
+                {filteredAssignedProjects.map(({ project, roles }) => {
                   const product = state.products.find((p) => p.id === project.productId);
+                  const vendor = product ? state.vendors.find((v) => v.id === product.vendorId) : undefined;
                   const projectUserTasks = userTasks.filter((t) => t.projectId === project.id);
                   const doneCount = projectUserTasks.filter((t) => t.status === 'done').length;
                   const totalCount = projectUserTasks.length;
                   const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
-                  const roleLabel =
-                    project.ownerId === viewedUser.id
-                      ? 'Project Owner'
-                      : project.pms.some((pm) => pm.userId === viewedUser.id)
-                      ? 'Project Manager'
-                      : project.memberIds.includes(viewedUser.id)
-                      ? 'Team Member'
-                      : 'Task Assignee';
+                  const roleLabel = roles.join(' · ');
 
                   return (
                     <button
@@ -874,8 +933,13 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
                             {project.name}
                           </div>
                           <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 truncate">
-                            {product ? `${product.name}${product.code ? ` (${product.code})` : ''}` : 'No product linked'} ·{' '}
-                            {roleLabel}
+                            {product ? `${product.name}${vendor ? ` (${vendor.name})` : ''}` : 'No product linked'}
+                            {' · '}
+                            {project.projectType ?? 'Implement'}
+                          </div>
+                          <div className="text-xs text-neutral-600 dark:text-neutral-300 mt-1 truncate">
+                            Role:{' '}
+                            <span className="font-medium text-sky-700 dark:text-sky-400">{roleLabel}</span>
                           </div>
                         </div>
                         <ProjectStatusBadge status={project.status} />
@@ -898,6 +962,19 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
                     </button>
                   );
                 })}
+              </div>
+            ) : assignedProjectEntries.length > 0 ? (
+              <div className="rounded-lg border border-dashed border-neutral-200 dark:border-zinc-800 p-8 text-center space-y-2">
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  No assigned projects match the stakeholder role &ldquo;{assignedRoleFilter}&rdquo;.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setAssignedRoleFilter('all')}
+                  className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                >
+                  Show all roles
+                </button>
               </div>
             ) : (
               <div className="rounded-lg border border-dashed border-neutral-200 dark:border-zinc-800 p-8 text-center text-xs text-neutral-500 dark:text-neutral-400">
@@ -984,7 +1061,8 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
                         <ProjectStatusBadge status={project.status} />
                       </div>
                       <div className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                        Product: {product ? `${product.name}${product.code ? ` (${product.code})` : ''}` : 'Unassigned'} ·{' '}
+                        Product: {product ? product.name : 'Unassigned'} · Role:{' '}
+                        {getProjectUserRoles(project, viewedUser.id).join(', ')} ·{' '}
                         <span className="font-mono-tabular">{tasks.length}</span> shown
                       </div>
                     </div>
@@ -1390,11 +1468,15 @@ export const MyPortfolioView: React.FC<MyPortfolioViewProps> = ({ onOpenTaskDraw
                   className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
                 >
                   <option value="">Select a product...</option>
-                  {state.products.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} {p.code ? `(${p.code})` : ''}
-                    </option>
-                  ))}
+                  {state.products.map((p) => {
+                    const v = state.vendors.find((vend) => vend.id === p.vendorId);
+                    return (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                        {v ? ` — ${v.name}` : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
 

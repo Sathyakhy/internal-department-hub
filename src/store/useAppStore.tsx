@@ -100,6 +100,20 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     ...p,
     projectType: p.projectType ?? ('Implement' as ProjectType),
   }));
+  const validVendorIds = new Set(nextVendors.map((v) => v.id));
+  const rawProducts = incoming.products ?? prev.products ?? baseSeed.products;
+  const nextProducts: ProductEntity[] = rawProducts.map((p) => {
+    const raw = p as ProductEntity & { code?: string };
+    const existingVendor = raw.vendorId && validVendorIds.has(raw.vendorId) ? raw.vendorId : '';
+    const inferredVendorFromProject =
+      nextProjects.find((proj) => proj.productId === raw.id && validVendorIds.has(proj.vendorId))?.vendorId ?? '';
+    return {
+      id: raw.id,
+      name: raw.name,
+      vendorId: existingVendor || inferredVendorFromProject || nextVendors[0]?.id || '',
+      description: raw.description ?? '',
+    };
+  });
   let nextTasks = incoming.tasks ?? prev.tasks ?? baseSeed.tasks;
 
   for (const starterTpl of STARTER_TEMPLATE_PROJECTS) {
@@ -140,6 +154,7 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     vacantRoles: incoming.vacantRoles ?? prev.vacantRoles ?? baseSeed.vacantRoles ?? [],
     customers: nextCustomers,
     vendors: nextVendors,
+    products: nextProducts,
     projects: nextProjects,
     tasks: nextTasks,
     projectUpdates: nextProjectUpdates,
@@ -3297,6 +3312,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const importConfigEntities = useCallback(
     (kind: 'customers' | 'vendors' | 'products', rows: Record<string, string>[]) => {
       let importedCount = 0;
+      let skippedMissingVendor = 0;
 
       setState((prev) => {
         if (kind === 'customers') {
@@ -3355,14 +3371,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return { ...prev, vendors: [...prev.vendors, ...added], auditLogs: [audit, ...prev.auditLogs] };
         }
 
+        const vendorByName = new Map(prev.vendors.map((v) => [v.name.trim().toLowerCase(), v.id]));
         const added: ProductEntity[] = [];
         for (const row of rows) {
           const name = getRowField(row, 'name', 'productname').trim();
           if (!name) continue;
+          const vendorKey = getRowField(row, 'vendor', 'vendorname', 'supplier').trim().toLowerCase();
+          const vendorId = vendorKey ? vendorByName.get(vendorKey) ?? '' : '';
+          if (!vendorId) {
+            skippedMissingVendor += 1;
+            continue;
+          }
           added.push({
             id: uid('prod'),
             name,
-            code: getRowField(row, 'productcode', 'code') || name.slice(0, 4).toUpperCase(),
+            vendorId,
             description: getRowField(row, 'description', 'desc'),
           });
         }
@@ -3382,7 +3405,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
 
       if (importedCount > 0) {
-        notify(`Imported ${importedCount} ${kind.slice(0, -1)}(s) from Excel`, 'success');
+        notify(
+          `Imported ${importedCount} ${kind.slice(0, -1)}(s) from Excel${
+            skippedMissingVendor > 0 ? ` (${skippedMissingVendor} skipped without matching Vendor)` : ''
+          }`,
+          'success'
+        );
+      } else if (skippedMissingVendor > 0) {
+        notify('Each product must match an existing Vendor name in Project Config.', 'warning');
       } else {
         notify(`No valid ${kind} rows found in spreadsheet.`, 'warning');
       }
@@ -3400,10 +3430,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const actor = prev.users.find((u) => u.id === prev.currentUserId) ?? prev.users[0];
         const customerByName = new Map(prev.customers.map((c) => [c.name.trim().toLowerCase(), c.id]));
         const vendorByName = new Map(prev.vendors.map((v) => [v.name.trim().toLowerCase(), v.id]));
-        const productByNameOrCode = new Map<string, string>();
+        const productByName = new Map<string, ProductEntity>();
         for (const p of prev.products) {
-          productByNameOrCode.set(p.name.trim().toLowerCase(), p.id);
-          if (p.code) productByNameOrCode.set(p.code.trim().toLowerCase(), p.id);
+          productByName.set(p.name.trim().toLowerCase(), p);
         }
 
         const VALID_TYPES: ProjectType[] = ['Presales', 'Implement', 'Support'];
@@ -3431,7 +3460,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           const custKey = getRowField(row, 'customer', 'customername').toLowerCase();
           const vendKey = getRowField(row, 'vendor', 'vendorname').toLowerCase();
-          const prodKey = getRowField(row, 'product', 'productname', 'productcode').toLowerCase();
+          const prodKey = getRowField(row, 'product', 'productname').toLowerCase();
+
+          const matchedProduct = prodKey ? productByName.get(prodKey) : undefined;
+          const vendorId =
+            (vendKey && vendorByName.get(vendKey)) ||
+            matchedProduct?.vendorId ||
+            prev.vendors[0]?.id ||
+            '';
+          const productId =
+            matchedProduct && (!vendorId || matchedProduct.vendorId === vendorId)
+              ? matchedProduct.id
+              : prev.products.find((p) => p.vendorId === vendorId)?.id ?? '';
 
           added.push({
             id: uid('proj'),
@@ -3444,8 +3484,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             dueDate,
             ownerId: actor?.id ?? prev.currentUserId,
             customerId: (custKey && customerByName.get(custKey)) || prev.customers[0]?.id || '',
-            vendorId: (vendKey && vendorByName.get(vendKey)) || prev.vendors[0]?.id || '',
-            productId: (prodKey && productByNameOrCode.get(prodKey)) || prev.products[0]?.id || '',
+            vendorId,
+            productId,
             pms: actor
               ? [
                   {

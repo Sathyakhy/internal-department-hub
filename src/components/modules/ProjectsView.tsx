@@ -57,6 +57,20 @@ type ProjectSubView =
   | 'support-log'
   | 'updates';
 
+const STAKEHOLDER_ROLE_SUGGESTIONS = [
+  'Project Manager',
+  'Lead Engineer',
+  'Presales Consultant',
+  'Solution Architect',
+  'Implementation Engineer',
+  'Support Lead',
+  'Support Engineer',
+  'Project Coordinator',
+  'Account Manager',
+  'Technical Advisor',
+  'Sponsor',
+];
+
 function getTabsForProjectType(type: ProjectType) {
   if (type === 'Presales') {
     return [
@@ -217,6 +231,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     contactId: '',
     name: '',
     email: '',
+    role: '',
   });
 
   const filteredProjects = useMemo(() => {
@@ -229,7 +244,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       .filter((p) => {
         if (!pq) return true;
         return p.pms.some(
-          (pm) => pm.name.toLowerCase().includes(pq) || pm.category.toLowerCase().includes(pq)
+          (pm) =>
+            pm.name.toLowerCase().includes(pq) ||
+            pm.category.toLowerCase().includes(pq) ||
+            (pm.role ?? '').toLowerCase().includes(pq)
         );
       })
       .filter((p) => {
@@ -330,6 +348,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   const openCreateProjectModal = () => {
     const defaultCustomerId = state.customers[0]?.id ?? '';
     const defaultVendorId = state.vendors[0]?.id ?? '';
+    const defaultProductId = state.products.find((p) => p.vendorId === defaultVendorId)?.id ?? '';
     setEditingProject(null);
     setLoadStarterOnCreate(true);
     setPForm({
@@ -342,13 +361,14 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
       customerId: defaultCustomerId,
       vendorId: defaultVendorId,
-      productId: state.products[0]?.id ?? '',
+      productId: defaultProductId,
       pms: [
         {
           id: `pm-${Date.now()}`,
           userId: currentUser.id,
           name: currentUser.fullName,
           email: currentUser.email,
+          role: 'Project Manager',
           category: 'Internal (eCam)',
         },
       ],
@@ -359,11 +379,16 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       contactId: '',
       name: '',
       email: '',
+      role: '',
     });
     setProjectModalOpen(true);
   };
 
   const openEditProjectModal = (proj: Project) => {
+    const vendorProducts = state.products.filter((p) => p.vendorId === proj.vendorId);
+    const validProductId = vendorProducts.some((p) => p.id === proj.productId)
+      ? proj.productId
+      : vendorProducts[0]?.id ?? '';
     setEditingProject(proj);
     setPForm({
       name: proj.name,
@@ -375,8 +400,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       dueDate: proj.dueDate,
       customerId: proj.customerId,
       vendorId: proj.vendorId,
-      productId: proj.productId,
-      pms: proj.pms,
+      productId: validProductId,
+      pms: proj.pms.map((pm) => ({ ...pm })),
     });
     setPmDraft({
       category: 'Internal (eCam)',
@@ -384,9 +409,15 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       contactId: '',
       name: '',
       email: '',
+      role: '',
     });
     setProjectModalOpen(true);
   };
+
+  const modalVendorProducts = useMemo(() => {
+    if (!pForm.vendorId) return [];
+    return state.products.filter((p) => p.vendorId === pForm.vendorId);
+  }, [pForm.vendorId, state.products]);
 
   const modalExternalContacts = useMemo(() => {
     if (pmDraft.category === 'Customer Contact') {
@@ -399,6 +430,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   }, [pmDraft.category, pForm.customerId, pForm.vendorId, state.customers, state.vendors]);
 
   const handleAddPmToForm = () => {
+    const customRole = pmDraft.role.trim();
+
     if (pmDraft.category === 'Internal (eCam)') {
       const user = state.users.find((u) => u.id === pmDraft.userId);
       if (!user) return;
@@ -406,9 +439,17 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         ...prev,
         pms: [
           ...prev.pms,
-          { id: `pm-${Date.now()}`, userId: user.id, name: user.fullName, email: user.email, category: 'Internal (eCam)' },
+          {
+            id: `pm-${Date.now()}`,
+            userId: user.id,
+            name: user.fullName,
+            email: user.email,
+            role: customRole || undefined,
+            category: 'Internal (eCam)',
+          },
         ],
       }));
+      setPmDraft((prev) => ({ ...prev, role: '' }));
     } else {
       const pickedContact =
         pmDraft.contactId && pmDraft.contactId !== '__custom__'
@@ -427,12 +468,12 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               email: pickedContact.email ?? '',
               phone: pickedContact.phone,
               telegram: pickedContact.telegram,
-              role: pickedContact.role,
+              role: customRole || pickedContact.role || undefined,
               category: pmDraft.category,
             },
           ],
         }));
-        setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '' }));
+        setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '', role: '' }));
         return;
       }
 
@@ -445,11 +486,12 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
             id: `pm-${Date.now()}`,
             name: pmDraft.name.trim(),
             email: pmDraft.email.trim(),
+            role: customRole || undefined,
             category: pmDraft.category,
           },
         ],
       }));
-      setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '' }));
+      setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '', role: '' }));
     }
   };
 
@@ -727,17 +769,25 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   const handleProjectSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editable || !pForm.name.trim()) return;
+    const cleanedPms = pForm.pms.map((pm) => ({
+      ...pm,
+      role: pm.role?.trim() || undefined,
+    }));
+    const ecamUserIds = cleanedPms.map((p) => p.userId).filter((x): x is string => Boolean(x));
+
     if (editingProject) {
-      updateProject(editingProject.id, pForm);
+      updateProject(editingProject.id, {
+        ...pForm,
+        pms: cleanedPms,
+        memberIds: Array.from(new Set([...editingProject.memberIds, ...ecamUserIds])),
+      });
     } else {
       const created = createProject(
         {
           ...pForm,
+          pms: cleanedPms,
           ownerId: currentUser.id,
-          memberIds: [
-            currentUser.id,
-            ...pForm.pms.map((p) => p.userId).filter((x): x is string => Boolean(x)),
-          ],
+          memberIds: Array.from(new Set([currentUser.id, ...ecamUserIds])),
           archived: false,
           isTemplate: false,
           visibleColumns: [
@@ -1020,7 +1070,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                    {cust?.name ?? 'Internal'} · {prod?.code ?? 'Core'} · {proj.projectType ?? 'Implement'}
+                    {cust?.name ?? 'Internal'} · {prod?.name ?? 'General'} · {proj.projectType ?? 'Implement'}
                     {proj.archived && ' · Archived'}
                   </div>
                   <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate mt-0.5">
@@ -1126,7 +1176,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   </span>
                 </div>
 
-                {/* Multi-Category PM Contacts */}
+                {/* Multi-Category Stakeholders & Roles */}
                 <div className="flex flex-wrap items-center gap-2 pt-1.5">
                   {activeProject.pms.map((pm) => (
                     <span
@@ -1136,11 +1186,20 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                       <span className="text-sky-600 dark:text-sky-400 font-medium">{pm.category}:</span>
                       <span>
                         {pm.name}
-                        {pm.role ? ` (${pm.role})` : ''}
+                        {pm.role ? ` — ${pm.role}` : ''}
                         {pm.telegram ? ` · ${pm.telegram}` : pm.phone ? ` · ${pm.phone}` : ''}
                       </span>
                     </span>
                   ))}
+                  {editable && (
+                    <button
+                      type="button"
+                      onClick={() => openEditProjectModal(activeProject)}
+                      className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline px-1"
+                    >
+                      {activeProject.pms.length === 0 ? '+ Add Stakeholder & Role' : 'Manage Roles'}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -2033,7 +2092,14 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   <select
                     value={pForm.vendorId}
                     onChange={(e) => {
-                      setPForm({ ...pForm, vendorId: e.target.value });
+                      const nextVendorId = e.target.value;
+                      const nextProducts = state.products.filter((p) => p.vendorId === nextVendorId);
+                      const keepProduct = nextProducts.some((p) => p.id === pForm.productId);
+                      setPForm({
+                        ...pForm,
+                        vendorId: nextVendorId,
+                        productId: keepProduct ? pForm.productId : nextProducts[0]?.id ?? '',
+                      });
                       setPmDraft((prev) => ({ ...prev, contactId: '' }));
                     }}
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
@@ -2049,123 +2115,210 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   <select
                     value={pForm.productId}
                     onChange={(e) => setPForm({ ...pForm, productId: e.target.value })}
-                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+                    disabled={!pForm.vendorId || modalVendorProducts.length === 0}
+                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-2 text-xs text-neutral-900 dark:text-neutral-100 disabled:opacity-60"
                   >
-                    <option value="">None</option>
-                    {state.products.map((pr) => (
-                      <option key={pr.id} value={pr.id}>{pr.name}</option>
-                    ))}
+                    {!pForm.vendorId ? (
+                      <option value="">Select a Vendor first...</option>
+                    ) : modalVendorProducts.length === 0 ? (
+                      <option value="">No products linked to vendor</option>
+                    ) : (
+                      <>
+                        <option value="">None</option>
+                        {modalVendorProducts.map((pr) => (
+                          <option key={pr.id} value={pr.id}>{pr.name}</option>
+                        ))}
+                      </>
+                    )}
                   </select>
+                  {pForm.vendorId && modalVendorProducts.length === 0 && (
+                    <p className="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+                      Link products to this vendor in Project Config.
+                    </p>
+                  )}
                 </div>
               </div>
 
-              {/* Multi-Category PM Assignment */}
+              {/* Multi-Category Project Stakeholders & Roles */}
               <div className="pt-2 border-t border-neutral-100 dark:border-zinc-800 space-y-2.5">
-                <div className="text-xs font-medium text-neutral-600 dark:text-neutral-400">
-                  Project Managers & Stakeholder Contacts
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-neutral-600 dark:text-neutral-400">
+                    Project Stakeholders &amp; Roles
+                  </div>
+                  <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    Internal (eCam) roles sync to each stakeholder&apos;s Portfolio
+                  </span>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {pForm.pms.map((pm) => (
-                    <span
-                      key={pm.id}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-neutral-200 dark:border-zinc-800 px-2.5 py-1 text-xs"
-                    >
-                      <span className="font-medium text-sky-600 dark:text-sky-400">{pm.category}:</span>
-                      <span>{pm.name}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPForm((prev) => ({ ...prev, pms: prev.pms.filter((x) => x.id !== pm.id) }))
-                        }
-                        className="text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
+
+                <datalist id="stakeholder-role-presets">
+                  {STAKEHOLDER_ROLE_SUGGESTIONS.map((roleOpt) => (
+                    <option key={roleOpt} value={roleOpt} />
                   ))}
-                </div>
+                </datalist>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={pmDraft.category}
-                    onChange={(e) =>
-                      setPmDraft({
-                        ...pmDraft,
-                        category: e.target.value as ProjectPMCategory,
-                        contactId: '',
-                        name: '',
-                        email: '',
-                      })
-                    }
-                    className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
-                  >
-                    <option value="Internal (eCam)">Internal (eCam)</option>
-                    <option value="Customer Contact">Customer Contact</option>
-                    <option value="Vendor Contact">Vendor Contact</option>
-                  </select>
+                {pForm.pms.length > 0 && (
+                  <div className="divide-y divide-neutral-100 dark:divide-zinc-800 rounded-lg border border-neutral-200 dark:border-zinc-800">
+                    {pForm.pms.map((pm) => (
+                      <div key={pm.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span className="font-medium text-sky-600 dark:text-sky-400 whitespace-nowrap">
+                            {pm.category}:
+                          </span>
+                          <span className="font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                            {pm.name}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 ml-auto">
+                          <input
+                            type="text"
+                            list="stakeholder-role-presets"
+                            value={pm.role ?? ''}
+                            onChange={(e) => {
+                              const nextRole = e.target.value;
+                              setPForm((prev) => ({
+                                ...prev,
+                                pms: prev.pms.map((x) => (x.id === pm.id ? { ...x, role: nextRole } : x)),
+                              }));
+                            }}
+                            placeholder="Project role (e.g. Lead Engineer)"
+                            className="w-48 rounded-md border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-xs text-neutral-900 dark:text-neutral-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPForm((prev) => ({ ...prev, pms: prev.pms.filter((x) => x.id !== pm.id) }))
+                            }
+                            className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                            aria-label={`Remove stakeholder ${pm.name}`}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
-                  {pmDraft.category === 'Internal (eCam)' ? (
+                <div className="space-y-2 rounded-lg border border-neutral-200/80 dark:border-zinc-800/80 bg-neutral-50/60 dark:bg-black/40 p-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <select
-                      value={pmDraft.userId}
-                      onChange={(e) => setPmDraft({ ...pmDraft, userId: e.target.value })}
-                      className="flex-1 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                      value={pmDraft.category}
+                      onChange={(e) =>
+                        setPmDraft({
+                          ...pmDraft,
+                          category: e.target.value as ProjectPMCategory,
+                          contactId: '',
+                          name: '',
+                          email: '',
+                          role: '',
+                        })
+                      }
+                      className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
                     >
-                      {state.users
-                        .filter((u) => u.isActive)
-                        .map((u) => (
-                          <option key={u.id} value={u.id}>
-                            {u.fullName}
-                          </option>
-                        ))}
+                      <option value="Internal (eCam)">Internal (eCam)</option>
+                      <option value="Customer Contact">Customer Contact</option>
+                      <option value="Vendor Contact">Vendor Contact</option>
                     </select>
-                  ) : (
-                    <>
-                      {modalExternalContacts.length > 0 && (
-                        <select
-                          value={pmDraft.contactId}
-                          onChange={(e) => setPmDraft({ ...pmDraft, contactId: e.target.value })}
-                          className="flex-1 min-w-[180px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
-                        >
-                          <option value="">
-                            Select {pmDraft.category === 'Customer Contact' ? 'Customer' : 'Vendor'} Staff...
-                          </option>
-                          {modalExternalContacts.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                              {c.role ? ` — ${c.role}` : ''}
-                              {c.telegram ? ` (${c.telegram})` : c.phone ? ` (${c.phone})` : ''}
+
+                    {pmDraft.category === 'Internal (eCam)' ? (
+                      <select
+                        value={pmDraft.userId}
+                        onChange={(e) => setPmDraft({ ...pmDraft, userId: e.target.value })}
+                        className="flex-1 min-w-[160px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                      >
+                        {state.users
+                          .filter((u) => u.isActive)
+                          .map((u) => (
+                            <option key={u.id} value={u.id}>
+                              {u.fullName}
                             </option>
                           ))}
-                          <option value="__custom__">+ Enter custom contact manually</option>
-                        </select>
-                      )}
-                      {(modalExternalContacts.length === 0 || pmDraft.contactId === '__custom__') && (
-                        <>
-                          <input
-                            type="text"
-                            placeholder="Contact Name"
-                            value={pmDraft.name}
-                            onChange={(e) => setPmDraft({ ...pmDraft, name: e.target.value })}
-                            className="flex-1 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
-                          />
-                          <input
-                            type="text"
-                            placeholder="Email / Telegram (Optional)"
-                            value={pmDraft.email}
-                            onChange={(e) => setPmDraft({ ...pmDraft, email: e.target.value })}
-                            className="flex-1 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
-                          />
-                        </>
-                      )}
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleAddPmToForm}
-                    className="px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium hover:bg-neutral-50 dark:hover:bg-zinc-900"
-                  >
-                    Add Contact
-                  </button>
+                      </select>
+                    ) : (
+                      <>
+                        {modalExternalContacts.length > 0 && (
+                          <select
+                            value={pmDraft.contactId}
+                            onChange={(e) => {
+                              const cid = e.target.value;
+                              const picked = modalExternalContacts.find((c) => c.id === cid);
+                              setPmDraft((prev) => ({
+                                ...prev,
+                                contactId: cid,
+                                role: picked?.role ?? prev.role,
+                              }));
+                            }}
+                            className="flex-1 min-w-[180px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                          >
+                            <option value="">
+                              Select {pmDraft.category === 'Customer Contact' ? 'Customer' : 'Vendor'} Staff...
+                            </option>
+                            {modalExternalContacts.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                                {c.role ? ` — ${c.role}` : ''}
+                                {c.telegram ? ` (${c.telegram})` : c.phone ? ` (${c.phone})` : ''}
+                              </option>
+                            ))}
+                            <option value="__custom__">+ Enter custom contact manually</option>
+                          </select>
+                        )}
+                        {(modalExternalContacts.length === 0 || pmDraft.contactId === '__custom__') && (
+                          <>
+                            <input
+                              type="text"
+                              placeholder="Contact Name"
+                              value={pmDraft.name}
+                              onChange={(e) => setPmDraft({ ...pmDraft, name: e.target.value })}
+                              className="flex-1 min-w-[140px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                            />
+                            <input
+                              type="text"
+                              placeholder="Email / Telegram (Optional)"
+                              value={pmDraft.email}
+                              onChange={(e) => setPmDraft({ ...pmDraft, email: e.target.value })}
+                              className="flex-1 min-w-[140px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                            />
+                          </>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Preset stakeholder role"
+                      value={STAKEHOLDER_ROLE_SUGGESTIONS.includes(pmDraft.role) ? pmDraft.role : ''}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setPmDraft((prev) => ({ ...prev, role: e.target.value }));
+                        }
+                      }}
+                      className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-700 dark:text-neutral-300"
+                    >
+                      <option value="">Preset role suggestions...</option>
+                      {STAKEHOLDER_ROLE_SUGGESTIONS.map((roleOpt) => (
+                        <option key={roleOpt} value={roleOpt}>
+                          {roleOpt}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      list="stakeholder-role-presets"
+                      placeholder="Or type custom role (e.g. Security Reviewer)"
+                      value={pmDraft.role}
+                      onChange={(e) => setPmDraft((prev) => ({ ...prev, role: e.target.value }))}
+                      className="flex-1 min-w-[180px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddPmToForm}
+                      className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium whitespace-nowrap"
+                    >
+                      Add Stakeholder
+                    </button>
+                  </div>
                 </div>
               </div>
 
