@@ -2,11 +2,17 @@ import { supabase } from '../integrations/supabase/client';
 import type { Json } from '../integrations/supabase/types';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { addDaysIso } from '../data/projectTemplates';
-import { DEFAULT_CERT_BG, LEGACY_DEFAULT_CERT_BG, SEED_STATE } from '../data/seedData';
+import { DEFAULT_CERT_BG, DEFAULT_PROJECT_ROLES, LEGACY_DEFAULT_CERT_BG, SEED_STATE } from '../data/seedData';
 import {
+  AmcContract,
+  AmcCoverageLevel,
+  AmcStatus,
   Announcement,
   AnnualAccomplishment,
   AppState,
+  AssetCategory,
+  AssetItem,
+  AssetStatus,
   AuditLogEntry,
   BrandingSettings,
   Course,
@@ -21,6 +27,7 @@ import {
   Project,
   ProjectFilterPreset,
   ProjectLogEntry,
+  ProjectRoleItem,
   ProjectType,
   ProjectUpdate,
   QuizAttempt,
@@ -34,6 +41,7 @@ import {
 } from '../types';
 import { getRowField, parseBooleanCell } from '../utils/excel';
 import { optimizeDataUrlImage } from '../utils/imageUpload';
+import { getStakeholderRoles } from '../utils/orgSort';
 import { canEditModule, canViewModule, getEffectivePermission } from '../utils/rbac';
 import { hasJoinedOverMonths } from '../utils/tenure';
 
@@ -44,6 +52,19 @@ const MAX_CLOUD_PAYLOAD_BYTES = 12_000_000;
 const clone = <T,>(val: T): T => JSON.parse(JSON.stringify(val));
 
 const uid = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+function isTransientNetworkMessage(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('networkerror') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('load failed') ||
+    lower.includes('network request failed') ||
+    lower.includes('aborterror') ||
+    lower.includes('the operation was aborted') ||
+    lower.includes('offline')
+  );
+}
 
 function applyTenuredOnboardingToUser(user: User, onboardingItems: OnboardingChecklistItem[]): User {
   if (!hasJoinedOverMonths(user.startDate, 3)) return user;
@@ -76,6 +97,8 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     permissions: {
       ...r.permissions,
       portfolio: r.permissions?.portfolio ?? 'edit',
+      assets: r.permissions?.assets ?? (r.id === 'role-admin' || r.id === 'role-pm' ? 'edit' : 'view'),
+      amc: r.permissions?.amc ?? (r.id === 'role-admin' || r.id === 'role-pm' ? 'edit' : 'view'),
     },
   }));
   const validCurrentUserId = nextUsers.some((u) => u.id === prev.currentUserId)
@@ -127,6 +150,13 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     })
   );
 
+  const nextProjectRoles =
+    incoming.projectRoles && incoming.projectRoles.length > 0
+      ? incoming.projectRoles
+      : prev.projectRoles && prev.projectRoles.length > 0
+      ? prev.projectRoles
+      : clone(DEFAULT_PROJECT_ROLES);
+
   return {
     ...baseSeed,
     ...prev,
@@ -144,6 +174,9 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     customers: nextCustomers,
     vendors: nextVendors,
     products: nextProducts,
+    projectRoles: nextProjectRoles,
+    assets: incoming.assets ?? prev.assets ?? [],
+    amcContracts: incoming.amcContracts ?? prev.amcContracts ?? [],
     projects: nextProjects,
     tasks: nextTasks,
     projectUpdates: nextProjectUpdates,
@@ -412,7 +445,7 @@ interface AppContextValue {
   updateAnnouncement: (id: string, patch: Partial<Announcement>) => void;
   deleteAnnouncement: (id: string) => void;
 
-  // Project Config (Customers, Vendors, Products)
+  // Project Config (Customers, Vendors, Products, Project Roles)
   createCustomer: (item: Omit<CustomerEntity, 'id'>) => void;
   updateCustomer: (id: string, patch: Partial<CustomerEntity>) => void;
   deleteCustomer: (id: string) => void;
@@ -422,6 +455,18 @@ interface AppContextValue {
   createProduct: (item: Omit<ProductEntity, 'id'>) => void;
   updateProduct: (id: string, patch: Partial<ProductEntity>) => void;
   deleteProduct: (id: string) => void;
+  createProjectRole: (item: Omit<ProjectRoleItem, 'id'>) => void;
+  updateProjectRole: (id: string, patch: Partial<ProjectRoleItem>) => void;
+  deleteProjectRole: (id: string) => void;
+
+  // Asset Inventory & AMC List
+  createAsset: (item: Omit<AssetItem, 'id' | 'createdAt' | 'updatedAt'>) => AssetItem;
+  updateAsset: (id: string, patch: Partial<AssetItem>) => void;
+  deleteAsset: (id: string) => void;
+  createAmcContract: (item: Omit<AmcContract, 'id' | 'createdAt' | 'updatedAt'>) => AmcContract;
+  updateAmcContract: (id: string, patch: Partial<AmcContract>) => void;
+  deleteAmcContract: (id: string) => void;
+  renewAmcContract: (id: string) => void;
 
   // Projects & Tasks
   createProject: (proj: Omit<Project, 'id' | 'createdAt'>) => Project;
@@ -465,6 +510,10 @@ interface AppContextValue {
 
   // My Portfolio (Product Holdings & Annual Accomplishments)
   createProductHolding: (holding: Omit<ProductHolding, 'id' | 'updatedAt'>) => ProductHolding;
+  createProductHoldingsBatch: (
+    holdings: Omit<ProductHolding, 'id' | 'updatedAt'>[],
+    categoryLabel?: string
+  ) => ProductHolding[];
   updateProductHolding: (id: string, patch: Partial<ProductHolding>) => void;
   deleteProductHolding: (id: string) => void;
   createAccomplishment: (acc: Omit<AnnualAccomplishment, 'id' | 'createdAt' | 'updatedAt'>) => AnnualAccomplishment;
@@ -474,7 +523,9 @@ interface AppContextValue {
   // Bulk Excel Imports
   importPositions: (rows: Record<string, string>[]) => void;
   importStaff: (rows: Record<string, string>[]) => void;
-  importConfigEntities: (kind: 'customers' | 'vendors' | 'products', rows: Record<string, string>[]) => void;
+  importConfigEntities: (kind: 'customers' | 'vendors' | 'products' | 'project-roles', rows: Record<string, string>[]) => void;
+  importAssets: (rows: Record<string, string>[]) => void;
+  importAmcContracts: (rows: Record<string, string>[]) => void;
   importProjects: (rows: Record<string, string>[]) => void;
   importTasks: (projectId: string, rows: Record<string, string>[]) => void;
   importOnboardingItems: (rows: Record<string, string>[]) => void;
@@ -530,6 +581,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const storageBucketMissingRef = useRef(false);
   const checkedImageSignaturesRef = useRef<Set<string>>(new Set());
   const lastRefreshCheckAtRef = useRef(0);
+  const isUnloadingRef = useRef(false);
 
   const offloadOversizedInlineAssets = useCallback(async (snapshot: AppState): Promise<AppState> => {
     const client = supabase;
@@ -745,8 +797,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const client = supabase;
       if (!client) return false;
 
+      if (isUnloadingRef.current) {
+        void savePendingBackup(snapshot, new Date().toISOString());
+        return false;
+      }
+
       if (isSavingRef.current) {
         queuedSaveRef.current = true;
+        return false;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        void savePendingBackup(snapshot, new Date().toISOString());
+        setCloudStatus('offline');
         return false;
       }
 
@@ -796,10 +859,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (writeError) {
           const msg = writeError.message ?? '';
           const isTimeout = writeError.code === '57014' || msg.toLowerCase().includes('timeout');
+          const isNetworkErr = isTransientNetworkMessage(msg);
           const attempt = retryCountRef.current;
 
-          // Preserve latest changes locally in IndexedDB so edits are never lost on timeout
+          // Preserve latest changes locally in IndexedDB so edits are never lost
           void savePendingBackup(preparedSnapshot, nowIso);
+
+          // Ignore fetch aborts triggered when the browser reloads or closes the page
+          if (isUnloadingRef.current) {
+            return false;
+          }
 
           if (attempt < 3) {
             console.warn(`Cloud save retry ${attempt + 1}/3`, writeError);
@@ -817,18 +886,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               notify(
                 isTimeout
                   ? `Database save timed out (${sizeMb} MB payload). Changes kept locally and retrying in ${Math.round(delayMs / 1000)}s...`
+                  : isNetworkErr
+                  ? `Network connection interrupted while saving. Changes kept locally and retrying in ${Math.round(delayMs / 1000)}s...`
                   : `Failed to save changes to database${msg ? ` (${msg})` : ''}. Retrying...`,
                 'warning'
               );
             }
           } else {
             const oversized = findLargestInlineAssets(preparedSnapshot);
-            if (isTimeout && oversized.length > 0) {
-              console.warn('Cloud save timed out due to oversized embedded files:', oversized, writeError);
+            if (isTimeout || isNetworkErr) {
+              console.warn(
+                isTimeout && oversized.length > 0
+                  ? 'Cloud save timed out due to oversized embedded files:'
+                  : 'Cloud save deferred due to transient network/timeout issue (saved locally in IndexedDB):',
+                oversized.length > 0 ? oversized : msg,
+                writeError
+              );
+              setCloudStatus(
+                typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'connecting'
+              );
+              // Keep retrying softly in the background every 30s until network recovers
+              if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+              retryTimerRef.current = setTimeout(() => {
+                retryTimerRef.current = null;
+                if (pendingSave.current && !isUnloadingRef.current) {
+                  void persistWorkspaceSnapshot(stateRef.current, { isRetry: true, silentError: true });
+                }
+              }, 30000);
             } else {
               console.error('Cloud save failed', writeError);
+              setCloudStatus('error');
             }
-            setCloudStatus('error');
+
             if (!options?.silentError) {
               const sizeMb = (payloadJson.length / 1024 / 1024).toFixed(2);
               const assetHint =
@@ -837,9 +926,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   : '';
               notify(
                 isTimeout
-                  ? `Changes saved locally, but cloud sync timed out (${sizeMb} MB payload).${assetHint} Replace large inline PDFs with Google Drive / external links (or create the Supabase "lms-media" storage bucket).`
+                  ? `Changes saved locally, but cloud sync timed out (${sizeMb} MB payload).${assetHint} Replace large inline PDFs with external links (or create the Supabase "lms-media" storage bucket).`
+                  : isNetworkErr
+                  ? 'Changes saved locally. Waiting for network connection to sync with cloud...'
                   : `Failed to save changes to database${msg ? ` (${msg})` : ''}.`,
-                isTimeout ? 'warning' : 'error'
+                isTimeout || isNetworkErr ? 'warning' : 'error'
               );
             }
           }
@@ -863,16 +954,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return true;
       } catch (err) {
-        console.error('Unexpected cloud save error', err);
-        setCloudStatus('error');
-        if (!options?.silentError && !options?.isRetry) {
-          const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
-          notify(`Network error while saving changes to database${detail}.`, 'error');
+        const errMsg = err instanceof Error ? err.message : String(err ?? '');
+        const isNetworkErr = err instanceof TypeError || isTransientNetworkMessage(errMsg);
+        void savePendingBackup(snapshot, new Date().toISOString());
+
+        if (isUnloadingRef.current) {
+          return false;
+        }
+
+        if (isNetworkErr) {
+          console.warn('Transient network error during cloud save (kept locally):', err);
+          setCloudStatus(
+            typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'connecting'
+          );
+          if (!retryTimerRef.current) {
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              if (pendingSave.current && !isUnloadingRef.current) {
+                void persistWorkspaceSnapshot(stateRef.current, { isRetry: true, silentError: true });
+              }
+            }, 6000);
+          }
+          if (!options?.silentError && !options?.isRetry) {
+            notify('Network connection interrupted. Changes saved locally and retrying...', 'warning');
+          }
+        } else {
+          console.error('Unexpected cloud save error', err);
+          setCloudStatus('error');
+          if (!options?.silentError && !options?.isRetry) {
+            const detail = errMsg ? ` (${errMsg})` : '';
+            notify(`Error while saving changes to database${detail}.`, 'error');
+          }
         }
         return false;
       } finally {
         isSavingRef.current = false;
-        if (queuedSaveRef.current) {
+        if (queuedSaveRef.current && !isUnloadingRef.current) {
           queuedSaveRef.current = false;
           setTimeout(() => {
             void persistWorkspaceSnapshot(stateRef.current, { silentError: true });
@@ -906,19 +1023,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (cancelled) return;
 
         if (error) {
-          console.error('Cloud load failed', error);
-          setCloudStatus('error');
+          const isNetErr = isTransientNetworkMessage(error.message ?? '');
+          if (isNetErr) {
+            console.warn('Transient cloud load failure, retrying...', error);
+          } else {
+            console.error('Cloud load failed', error);
+          }
+          setCloudStatus(isNetErr ? 'connecting' : 'error');
           setIsCloudHydrating(false);
-          if (attempt === 1) {
-            notify(
-              `Could not reach database on startup${error.message ? ` (${error.message})` : ''}. Retrying...`,
-              'error'
-            );
+          if (attempt <= 3) {
+            if (attempt === 1) {
+              notify(
+                `Could not reach database on startup${error.message ? ` (${error.message})` : ''}. Retrying...`,
+                isNetErr ? 'warning' : 'error'
+              );
+            }
             retryTimer = setTimeout(() => {
               if (!cancelled && !cloudReady.current) {
-                void hydrate(2);
+                void hydrate(attempt + 1);
               }
-            }, 2500);
+            }, attempt * 2500);
+          } else if (isNetErr) {
+            setCloudStatus('error');
           }
           return;
         }
@@ -963,7 +1089,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch (err) {
         if (cancelled) return;
-        console.error('Unexpected cloud sync error', err);
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        const isNetErr = err instanceof TypeError || isTransientNetworkMessage(msg);
+        if (isNetErr && attempt <= 3) {
+          console.warn('Transient cloud sync error during startup, retrying...', err);
+          setCloudStatus('connecting');
+          retryTimer = setTimeout(() => {
+            if (!cancelled && !cloudReady.current) {
+              void hydrate(attempt + 1);
+            }
+          }, attempt * 2500);
+          return;
+        }
+        if (isNetErr) {
+          console.warn('Cloud sync deferred due to network unavailability on startup', err);
+        } else {
+          console.error('Unexpected cloud sync error', err);
+        }
         setCloudStatus('error');
         setIsCloudHydrating(false);
       }
@@ -1012,8 +1154,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const client = supabase;
     if (!client) return;
 
+    const persistLocalOnly = () => {
+      if (!pendingSave.current || !cloudReady.current) return;
+      void savePendingBackup(stateRef.current, new Date().toISOString());
+    };
+
     const flush = () => {
       if (!pendingSave.current || !cloudReady.current) return;
+      void savePendingBackup(stateRef.current, new Date().toISOString());
+      if (isUnloadingRef.current) return;
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -1022,70 +1171,120 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      isUnloadingRef.current = true;
       if (pendingSave.current || isSavingRef.current) {
-        flush();
+        persistLocalOnly();
         e.preventDefault();
         e.returnValue = '';
       }
     };
 
+    const handlePageHide = () => {
+      isUnloadingRef.current = true;
+      persistLocalOnly();
+    };
+
+    const handlePageShow = () => {
+      isUnloadingRef.current = false;
+      if (pendingSave.current && cloudReady.current) {
+        void persistWorkspaceSnapshot(stateRef.current, { isRetry: true, silentError: true });
+      }
+    };
+
     const refresh = async (forceCheck = false) => {
-      if (!cloudReady.current || pendingSave.current || isSavingRef.current) return;
+      if (!cloudReady.current || pendingSave.current || isSavingRef.current || isUnloadingRef.current) {
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const now = Date.now();
       if (!forceCheck && now - lastRefreshCheckAtRef.current < 15_000) return;
       lastRefreshCheckAtRef.current = now;
 
-      // Lightweight metadata check first (~100 bytes) to avoid pulling multi-MB JSONB every 15-30s
-      const { data: meta, error: metaError } = await client
-        .from('workspace_state')
-        .select('updated_at')
-        .eq('id', 'main')
-        .maybeSingle();
-      if (metaError || !meta?.updated_at || pendingSave.current || isSavingRef.current) return;
-      if (meta.updated_at === remoteUpdatedAt.current) return;
+      try {
+        // Lightweight metadata check first (~100 bytes) to avoid pulling multi-MB JSONB every 15-30s
+        const { data: meta, error: metaError } = await client
+          .from('workspace_state')
+          .select('updated_at')
+          .eq('id', 'main')
+          .maybeSingle();
+        if (metaError || !meta?.updated_at || pendingSave.current || isSavingRef.current) return;
+        if (meta.updated_at === remoteUpdatedAt.current) return;
 
-      const remoteTs = new Date(meta.updated_at).getTime();
-      const localTs = remoteUpdatedAt.current ? new Date(remoteUpdatedAt.current).getTime() : 0;
-      if (remoteTs <= localTs + 1000) return;
+        const remoteTs = new Date(meta.updated_at).getTime();
+        const localTs = remoteUpdatedAt.current ? new Date(remoteUpdatedAt.current).getTime() : 0;
+        if (remoteTs <= localTs + 1000) return;
 
-      const { data, error } = await client
-        .from('workspace_state')
-        .select('data, updated_at')
-        .eq('id', 'main')
-        .maybeSingle();
-      if (error || !data?.data || pendingSave.current || isSavingRef.current) return;
+        const { data, error } = await client
+          .from('workspace_state')
+          .select('data, updated_at')
+          .eq('id', 'main')
+          .maybeSingle();
+        if (error || !data?.data || pendingSave.current || isSavingRef.current) return;
 
-      const hydrated = buildHydratedState(stateRef.current, data.data as Partial<AppState>);
-      lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
-      remoteUpdatedAt.current = data.updated_at;
-      setState(hydrated);
-      setLastCloudSyncAt(data.updated_at);
-      setCloudStatus('synced');
+        const hydrated = buildHydratedState(stateRef.current, data.data as Partial<AppState>);
+        lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
+        remoteUpdatedAt.current = data.updated_at;
+        setState(hydrated);
+        setLastCloudSyncAt(data.updated_at);
+        setCloudStatus('synced');
+      } catch {
+        // Ignore background refresh network glitches
+      }
     };
 
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flush();
-      else void refresh();
+      if (document.visibilityState === 'hidden') {
+        flush();
+      } else {
+        isUnloadingRef.current = false;
+        if (pendingSave.current && cloudReady.current) {
+          void persistWorkspaceSnapshot(stateRef.current, { isRetry: true, silentError: true });
+        } else {
+          void refresh();
+        }
+      }
     };
 
     const onFocus = () => {
-      void refresh();
+      isUnloadingRef.current = false;
+      if (pendingSave.current && cloudReady.current) {
+        void persistWorkspaceSnapshot(stateRef.current, { isRetry: true, silentError: true });
+      } else {
+        void refresh();
+      }
+    };
+
+    const onOnline = () => {
+      isUnloadingRef.current = false;
+      if (pendingSave.current && cloudReady.current) {
+        void persistWorkspaceSnapshot(stateRef.current, { isRetry: true });
+      } else {
+        void refresh(true);
+      }
     };
 
     window.addEventListener('beforeunload', handleBeforeUnload);
-    window.addEventListener('pagehide', flush);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
     const interval = setInterval(() => {
       void refresh(true);
     }, 30000);
 
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
       clearInterval(interval);
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
     };
   }, [persistWorkspaceSnapshot]);
 
@@ -1108,35 +1307,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return false;
     }
     setCloudStatus('connecting');
-    const { data, error } = await supabase
-      .from('workspace_state')
-      .select('data, updated_at')
-      .eq('id', 'main')
-      .maybeSingle();
+    try {
+      const { data, error } = await supabase
+        .from('workspace_state')
+        .select('data, updated_at')
+        .eq('id', 'main')
+        .maybeSingle();
 
-    if (error) {
-      console.error('Manual cloud pull failed', error);
-      setCloudStatus('error');
-      notify('Failed to load workspace data from database.', 'error');
-      return false;
-    }
-    const remoteData = (data?.data ?? null) as Partial<AppState> | null;
-    if (!remoteData || Object.keys(remoteData).length === 0) {
+      if (error) {
+        const isNetErr = isTransientNetworkMessage(error.message ?? '');
+        if (isNetErr) {
+          console.warn('Manual cloud pull interrupted by network error', error);
+        } else {
+          console.error('Manual cloud pull failed', error);
+        }
+        setCloudStatus('error');
+        notify('Failed to load workspace data from database.', 'error');
+        return false;
+      }
+      const remoteData = (data?.data ?? null) as Partial<AppState> | null;
+      if (!remoteData || Object.keys(remoteData).length === 0) {
+        setCloudStatus('synced');
+        notify('No saved workspace data found in cloud database yet.', 'info');
+        return false;
+      }
+
+      const hydrated = buildHydratedState(stateRef.current, remoteData);
+      lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
+      remoteUpdatedAt.current = data?.updated_at ?? null;
+      pendingSave.current = false;
+      setState(hydrated);
+      cloudReady.current = true;
+      setLastCloudSyncAt(data?.updated_at ?? new Date().toISOString());
       setCloudStatus('synced');
-      notify('No saved workspace data found in cloud database yet.', 'info');
+      notify('Loaded workspace data from cloud database');
+      return true;
+    } catch (err) {
+      console.warn('Manual cloud pull network error', err);
+      setCloudStatus('error');
+      notify('Network error while loading workspace data from database.', 'error');
       return false;
     }
-
-    const hydrated = buildHydratedState(stateRef.current, remoteData);
-    lastSavedPayloadRef.current = JSON.stringify(serializeForCloud(hydrated));
-    remoteUpdatedAt.current = data?.updated_at ?? null;
-    pendingSave.current = false;
-    setState(hydrated);
-    cloudReady.current = true;
-    setLastCloudSyncAt(data?.updated_at ?? new Date().toISOString());
-    setCloudStatus('synced');
-    notify('Loaded workspace data from cloud database');
-    return true;
   }, [notify]);
 
 
@@ -2101,6 +2312,336 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [makeAudit, notify]
   );
 
+  // Project Roles (Project Config)
+  const createProjectRole = useCallback(
+    (item: Omit<ProjectRoleItem, 'id'>) => {
+      const created: ProjectRoleItem = { ...item, id: uid('prole') };
+      setState((prev) => {
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'project-config',
+          'project_roles',
+          created.id,
+          `Created project role "${created.name}"`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          projectRoles: [...prev.projectRoles, created],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify(`Project role "${created.name}" added`);
+    },
+    [makeAudit, notify]
+  );
+
+  const updateProjectRole = useCallback(
+    (id: string, patch: Partial<ProjectRoleItem>) => {
+      setState((prev) => {
+        const existing = prev.projectRoles.find((r) => r.id === id);
+        if (!existing) return prev;
+        const updated = { ...existing, ...patch };
+        const renamed = existing.name !== updated.name;
+        const nextProjects = renamed
+          ? prev.projects.map((proj) => ({
+              ...proj,
+              pms: proj.pms.map((pm) => {
+                const curRoles = getStakeholderRoles(pm);
+                const hasOld = curRoles.some((r) => r.toLowerCase() === existing.name.trim().toLowerCase());
+                if (!hasOld) return pm;
+                const mappedRoles = Array.from(
+                  new Set(
+                    curRoles.map((r) =>
+                      r.toLowerCase() === existing.name.trim().toLowerCase() ? updated.name : r
+                    )
+                  )
+                );
+                return {
+                  ...pm,
+                  roles: mappedRoles,
+                  role: mappedRoles.join(', '),
+                };
+              }),
+            }))
+          : prev.projects;
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'project-config',
+          'project_roles',
+          id,
+          `Updated project role "${updated.name}"`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          projectRoles: prev.projectRoles.map((r) => (r.id === id ? updated : r)),
+          projects: nextProjects,
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Project role updated');
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteProjectRole = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.projectRoles.find((r) => r.id === id);
+        if (!existing) return prev;
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'project-config',
+          'project_roles',
+          id,
+          `Deleted project role "${existing.name}"`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          projectRoles: prev.projectRoles.filter((r) => r.id !== id),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Project role deleted');
+    },
+    [makeAudit, notify]
+  );
+
+  // Asset Inventory
+  const createAsset = useCallback(
+    (item: Omit<AssetItem, 'id' | 'createdAt' | 'updatedAt'>): AssetItem => {
+      const now = new Date().toISOString();
+      const created: AssetItem = {
+        ...item,
+        id: uid('ast'),
+        createdAt: now,
+        updatedAt: now,
+      };
+      setState((prev) => {
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'assets',
+          'assets',
+          created.id,
+          `Added asset "${created.assetTag} · ${created.name}"`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          assets: [created, ...prev.assets],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify(`Asset "${created.assetTag || created.name}" added`);
+      return created;
+    },
+    [makeAudit, notify]
+  );
+
+  const updateAsset = useCallback(
+    (id: string, patch: Partial<AssetItem>) => {
+      setState((prev) => {
+        const existing = prev.assets.find((a) => a.id === id);
+        if (!existing) return prev;
+        const updated: AssetItem = {
+          ...existing,
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        };
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'assets',
+          'assets',
+          id,
+          `Updated asset "${updated.assetTag} · ${updated.name}"`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          assets: prev.assets.map((a) => (a.id === id ? updated : a)),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Asset updated');
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteAsset = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.assets.find((a) => a.id === id);
+        if (!existing) return prev;
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'assets',
+          'assets',
+          id,
+          `Deleted asset "${existing.assetTag} · ${existing.name}"`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          assets: prev.assets.filter((a) => a.id !== id),
+          amcContracts: prev.amcContracts.map((c) =>
+            c.assetIds.includes(id)
+              ? { ...c, assetIds: c.assetIds.filter((aid) => aid !== id), updatedAt: new Date().toISOString() }
+              : c
+          ),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Asset deleted');
+    },
+    [makeAudit, notify]
+  );
+
+  // AMC Contracts
+  const createAmcContract = useCallback(
+    (item: Omit<AmcContract, 'id' | 'createdAt' | 'updatedAt'>): AmcContract => {
+      const now = new Date().toISOString();
+      const created: AmcContract = {
+        ...item,
+        id: uid('amc'),
+        createdAt: now,
+        updatedAt: now,
+      };
+      setState((prev) => {
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'amc',
+          'amc_contracts',
+          created.id,
+          `Created AMC "${created.contractNumber} · ${created.title}"`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          amcContracts: [created, ...prev.amcContracts],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify(`AMC contract "${created.contractNumber || created.title}" created`);
+      return created;
+    },
+    [makeAudit, notify]
+  );
+
+  const updateAmcContract = useCallback(
+    (id: string, patch: Partial<AmcContract>) => {
+      setState((prev) => {
+        const existing = prev.amcContracts.find((c) => c.id === id);
+        if (!existing) return prev;
+        const updated: AmcContract = {
+          ...existing,
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        };
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'amc',
+          'amc_contracts',
+          id,
+          `Updated AMC "${updated.contractNumber} · ${updated.title}"`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          amcContracts: prev.amcContracts.map((c) => (c.id === id ? updated : c)),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('AMC contract updated');
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteAmcContract = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.amcContracts.find((c) => c.id === id);
+        if (!existing) return prev;
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'amc',
+          'amc_contracts',
+          id,
+          `Deleted AMC "${existing.contractNumber} · ${existing.title}"`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          amcContracts: prev.amcContracts.filter((c) => c.id !== id),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('AMC contract deleted');
+    },
+    [makeAudit, notify]
+  );
+
+  const renewAmcContract = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.amcContracts.find((c) => c.id === id);
+        if (!existing) return prev;
+        const baseEnd = /^\d{4}-\d{2}-\d{2}$/.test(existing.endDate)
+          ? existing.endDate
+          : new Date().toISOString().slice(0, 10);
+        const startObj = new Date(`${baseEnd}T00:00:00Z`);
+        startObj.setUTCDate(startObj.getUTCDate() + 1);
+        const nextStart = startObj.toISOString().slice(0, 10);
+        const endObj = new Date(`${baseEnd}T00:00:00Z`);
+        endObj.setUTCFullYear(endObj.getUTCFullYear() + 1);
+        const nextEnd = endObj.toISOString().slice(0, 10);
+        const updated: AmcContract = {
+          ...existing,
+          startDate: nextStart,
+          endDate: nextEnd,
+          status: 'Active',
+          updatedAt: new Date().toISOString(),
+        };
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'amc',
+          'amc_contracts',
+          id,
+          `Renewed AMC "${updated.contractNumber}" to ${nextStart} → ${nextEnd}`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          amcContracts: prev.amcContracts.map((c) => (c.id === id ? updated : c)),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('AMC contract renewed for 1 year');
+    },
+    [makeAudit, notify]
+  );
+
   // Projects & Tasks
   const createProject = useCallback(
     (proj: Omit<Project, 'id' | 'createdAt'>) => {
@@ -2934,6 +3475,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [makeAudit, notify]
   );
 
+  const createProductHoldingsBatch = useCallback(
+    (holdingInputs: Omit<ProductHolding, 'id' | 'updatedAt'>[], categoryLabel?: string) => {
+      if (holdingInputs.length === 0) return [];
+      const now = new Date().toISOString();
+      const createdList: ProductHolding[] = holdingInputs.map((input, idx) => ({
+        ...input,
+        id: `${uid('hold')}-${idx}`,
+        updatedAt: now,
+      }));
+
+      setState((prev) => {
+        const ownerName = prev.users.find((u) => u.id === createdList[0].userId)?.fullName ?? 'Staff';
+        const productNames = createdList
+          .map((item) => prev.products.find((p) => p.id === item.productId)?.name ?? 'Product')
+          .join(', ');
+        const summary = categoryLabel
+          ? `Assigned category "${categoryLabel}" (${createdList.length} product${createdList.length === 1 ? '' : 's'}: ${productNames}) to ${ownerName}`
+          : `Assigned ${createdList.length} product${createdList.length === 1 ? '' : 's'} (${productNames}) to ${ownerName}`;
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'portfolio',
+          'product_holdings',
+          createdList[0].id,
+          summary,
+          null,
+          createdList
+        );
+        return {
+          ...prev,
+          productHoldings: [...createdList, ...prev.productHoldings],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+
+      notify(
+        categoryLabel
+          ? `Assigned ${createdList.length} product${createdList.length === 1 ? '' : 's'} in ${categoryLabel} to portfolio`
+          : `Assigned ${createdList.length} product${createdList.length === 1 ? '' : 's'} to portfolio`
+      );
+      return createdList;
+    },
+    [makeAudit, notify]
+  );
+
   const updateProductHolding = useCallback(
     (id: string, patch: Partial<ProductHolding>) => {
       setState((prev) => {
@@ -3295,7 +3881,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const importConfigEntities = useCallback(
-    (kind: 'customers' | 'vendors' | 'products', rows: Record<string, string>[]) => {
+    (kind: 'customers' | 'vendors' | 'products' | 'project-roles', rows: Record<string, string>[]) => {
       let importedCount = 0;
       let skippedMissingVendor = 0;
 
@@ -3356,6 +3942,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return { ...prev, vendors: [...prev.vendors, ...added], auditLogs: [audit, ...prev.auditLogs] };
         }
 
+        if (kind === 'project-roles') {
+          const existingNames = new Set(prev.projectRoles.map((r) => r.name.trim().toLowerCase()));
+          const added: ProjectRoleItem[] = [];
+          for (const row of rows) {
+            const name = getRowField(row, 'name', 'rolename', 'role').trim();
+            if (!name || existingNames.has(name.toLowerCase())) continue;
+            existingNames.add(name.toLowerCase());
+            const rawRank = Number(getRowField(row, 'priority', 'prioritylevel', 'rank'));
+            added.push({
+              id: uid('prole'),
+              name,
+              priorityLevel: Number.isFinite(rawRank) && rawRank > 0 ? Math.min(100, Math.round(rawRank)) : 50,
+              description: getRowField(row, 'description', 'desc'),
+            });
+          }
+          importedCount = added.length;
+          if (added.length === 0) return prev;
+          const audit = makeAudit(
+            prev,
+            'CREATE',
+            'project-config',
+            'project_roles',
+            added.map((a) => a.id).join(','),
+            `Imported ${added.length} project role(s) from Excel`,
+            null,
+            added
+          );
+          return { ...prev, projectRoles: [...prev.projectRoles, ...added], auditLogs: [audit, ...prev.auditLogs] };
+        }
+
         const vendorByName = new Map(prev.vendors.map((v) => [v.name.trim().toLowerCase(), v.id]));
         const added: ProductEntity[] = [];
         for (const row of rows) {
@@ -3371,7 +3987,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             id: uid('prod'),
             name,
             vendorId,
-            description: getRowField(row, 'description', 'desc'),
+            description: getRowField(row, 'category', 'productcategory', 'description', 'desc'),
           });
         }
         importedCount = added.length;
@@ -3389,9 +4005,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ...prev, products: [...prev.products, ...added], auditLogs: [audit, ...prev.auditLogs] };
       });
 
+      const singularLabel = kind === 'project-roles' ? 'project role' : kind.slice(0, -1);
       if (importedCount > 0) {
         notify(
-          `Imported ${importedCount} ${kind.slice(0, -1)}(s) from Excel${
+          `Imported ${importedCount} ${singularLabel}(s) from Excel${
             skippedMissingVendor > 0 ? ` (${skippedMissingVendor} skipped without matching Vendor)` : ''
           }`,
           'success'
@@ -3399,7 +4016,214 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (skippedMissingVendor > 0) {
         notify('Each product must match an existing Vendor name in Project Config.', 'warning');
       } else {
-        notify(`No valid ${kind} rows found in spreadsheet.`, 'warning');
+        notify(`No valid ${singularLabel} rows found in spreadsheet.`, 'warning');
+      }
+    },
+    [makeAudit, notify]
+  );
+
+  const importAssets = useCallback(
+    (rows: Record<string, string>[]) => {
+      let importedCount = 0;
+
+      setState((prev) => {
+        const VALID_CATS: AssetCategory[] = [
+          'Server / Appliance',
+          'Network / Security',
+          'Workstation / Laptop',
+          'Software License',
+          'Demo / Lab Unit',
+          'Accessory / Other',
+        ];
+        const VALID_STATUSES: AssetStatus[] = [
+          'Active',
+          'In Stock',
+          'Under Maintenance',
+          'Retired',
+          'Decommissioned',
+        ];
+        const customerByName = new Map(prev.customers.map((c) => [c.name.trim().toLowerCase(), c.id]));
+        const vendorByName = new Map(prev.vendors.map((v) => [v.name.trim().toLowerCase(), v.id]));
+        const productByName = new Map(prev.products.map((p) => [p.name.trim().toLowerCase(), p]));
+        const projectByName = new Map(prev.projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
+        const userByEmail = new Map(prev.users.map((u) => [u.email.trim().toLowerCase(), u.id]));
+        const userByName = new Map(prev.users.map((u) => [u.fullName.trim().toLowerCase(), u.id]));
+        const now = new Date().toISOString();
+
+        const added: AssetItem[] = [];
+        rows.forEach((row, idx) => {
+          const name = getRowField(row, 'name', 'assetname', 'title').trim();
+          const assetTag = getRowField(row, 'assettag', 'tag', 'code').trim() || `AST-${Date.now().toString().slice(-4)}-${idx + 1}`;
+          if (!name && !getRowField(row, 'assettag', 'tag')) return;
+
+          const rawCat = getRowField(row, 'category', 'type').toLowerCase();
+          const category =
+            VALID_CATS.find((c) => c.toLowerCase() === rawCat) ??
+            (rawCat.includes('server') ? 'Server / Appliance' : rawCat.includes('net') || rawCat.includes('sec') ? 'Network / Security' : rawCat.includes('soft') || rawCat.includes('lic') ? 'Software License' : rawCat.includes('demo') || rawCat.includes('lab') ? 'Demo / Lab Unit' : rawCat.includes('work') || rawCat.includes('lap') ? 'Workstation / Laptop' : 'Accessory / Other');
+
+          const rawStatus = getRowField(row, 'status').toLowerCase();
+          const status = VALID_STATUSES.find((s) => s.toLowerCase() === rawStatus) ?? 'Active';
+
+          const prodKey = getRowField(row, 'product', 'productname').toLowerCase();
+          const matchedProd = prodKey ? productByName.get(prodKey) : undefined;
+          const vendKey = getRowField(row, 'vendor', 'vendorname').toLowerCase();
+          const vendorId = (vendKey && vendorByName.get(vendKey)) || matchedProd?.vendorId || '';
+          const productId = matchedProd && (!vendorId || matchedProd.vendorId === vendorId) ? matchedProd.id : '';
+
+          const custKey = getRowField(row, 'customer', 'customername').toLowerCase();
+          const projKey = getRowField(row, 'project', 'projectname').toLowerCase();
+          const picKey = getRowField(row, 'pic', 'custodian', 'assignedto', 'owner').toLowerCase();
+          const assignedUserId = (picKey && (userByEmail.get(picKey) || userByName.get(picKey))) || '';
+
+          const rawCost = Number(getRowField(row, 'cost', 'price', 'value').replace(/[^0-9.-]/g, ''));
+          const rawPurchase = getRowField(row, 'purchasedate', 'purchase');
+          const rawWarranty = getRowField(row, 'warrantyenddate', 'warrantyend', 'warranty');
+
+          added.push({
+            id: uid('ast'),
+            assetTag,
+            name: name || assetTag,
+            category,
+            serialNumber: getRowField(row, 'serialnumber', 'serial', 'sn'),
+            model: getRowField(row, 'model'),
+            vendorId,
+            productId,
+            customerId: (custKey && customerByName.get(custKey)) || '',
+            projectId: (projKey && projectByName.get(projKey)) || '',
+            assignedUserId,
+            location: getRowField(row, 'location', 'site'),
+            purchaseDate: /^\d{4}-\d{2}-\d{2}$/.test(rawPurchase) ? rawPurchase : '',
+            warrantyEndDate: /^\d{4}-\d{2}-\d{2}$/.test(rawWarranty) ? rawWarranty : '',
+            cost: Number.isFinite(rawCost) && getRowField(row, 'cost', 'price', 'value') !== '' ? rawCost : null,
+            status,
+            notes: getRowField(row, 'notes', 'remark', 'description'),
+            createdAt: now,
+            updatedAt: now,
+          });
+        });
+
+        importedCount = added.length;
+        if (added.length === 0) return prev;
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'assets',
+          'assets',
+          added.map((a) => a.id).join(','),
+          `Imported ${added.length} asset(s) from Excel`,
+          null,
+          added
+        );
+        return { ...prev, assets: [...added, ...prev.assets], auditLogs: [audit, ...prev.auditLogs] };
+      });
+
+      if (importedCount > 0) {
+        notify(`Imported ${importedCount} asset${importedCount === 1 ? '' : 's'} from Excel`, 'success');
+      } else {
+        notify('No valid asset rows found in spreadsheet.', 'warning');
+      }
+    },
+    [makeAudit, notify]
+  );
+
+  const importAmcContracts = useCallback(
+    (rows: Record<string, string>[]) => {
+      let importedCount = 0;
+
+      setState((prev) => {
+        const VALID_SLAS: AmcCoverageLevel[] = ['24x7', '8x5 NBD', 'Preventive + On-Call', 'Software Support'];
+        const VALID_STATUSES: AmcStatus[] = ['Active', 'Expiring Soon', 'Expired', 'Pending Renewal', 'Cancelled'];
+        const customerByName = new Map(prev.customers.map((c) => [c.name.trim().toLowerCase(), c.id]));
+        const vendorByName = new Map(prev.vendors.map((v) => [v.name.trim().toLowerCase(), v.id]));
+        const productByName = new Map(prev.products.map((p) => [p.name.trim().toLowerCase(), p]));
+        const projectByName = new Map(prev.projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
+        const assetByTag = new Map(prev.assets.map((a) => [a.assetTag.trim().toLowerCase(), a.id]));
+        const assetByName = new Map(prev.assets.map((a) => [a.name.trim().toLowerCase(), a.id]));
+        const userByEmail = new Map(prev.users.map((u) => [u.email.trim().toLowerCase(), u.id]));
+        const userByName = new Map(prev.users.map((u) => [u.fullName.trim().toLowerCase(), u.id]));
+        const today = new Date().toISOString().slice(0, 10);
+        const nextYear = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10);
+        const now = new Date().toISOString();
+
+        const added: AmcContract[] = [];
+        rows.forEach((row, idx) => {
+          const title = getRowField(row, 'title', 'contracttitle', 'name').trim();
+          const contractNumber = getRowField(row, 'contractnumber', 'contractno', 'ref').trim() || `AMC-${Date.now().toString().slice(-4)}-${idx + 1}`;
+          if (!title && !getRowField(row, 'contractnumber', 'contractno')) return;
+
+          const prodKey = getRowField(row, 'product', 'productname').toLowerCase();
+          const matchedProd = prodKey ? productByName.get(prodKey) : undefined;
+          const vendKey = getRowField(row, 'vendor', 'vendorname').toLowerCase();
+          const vendorId = (vendKey && vendorByName.get(vendKey)) || matchedProd?.vendorId || '';
+          const productId = matchedProd && (!vendorId || matchedProd.vendorId === vendorId) ? matchedProd.id : '';
+
+          const custKey = getRowField(row, 'customer', 'customername').toLowerCase();
+          const projKey = getRowField(row, 'project', 'projectname').toLowerCase();
+          const picKey = getRowField(row, 'pic', 'owner', 'assignedto').toLowerCase();
+          const picUserId = (picKey && (userByEmail.get(picKey) || userByName.get(picKey))) || prev.currentUserId;
+
+          const rawAssets = getRowField(row, 'assets', 'assettags', 'coveredassets');
+          const assetIds = rawAssets
+            ? Array.from(
+                new Set(
+                  rawAssets
+                    .split(/[;,]+/)
+                    .map((s) => s.trim().toLowerCase())
+                    .map((k) => assetByTag.get(k) || assetByName.get(k))
+                    .filter((x): x is string => Boolean(x))
+                )
+              )
+            : [];
+
+          const rawSla = getRowField(row, 'slatier', 'sla', 'coverage').toLowerCase();
+          const slaTier = VALID_SLAS.find((s) => s.toLowerCase() === rawSla) ?? '8x5 NBD';
+          const rawStatus = getRowField(row, 'status').toLowerCase();
+          const status = VALID_STATUSES.find((s) => s.toLowerCase() === rawStatus) ?? 'Active';
+          const rawStart = getRowField(row, 'startdate', 'start');
+          const rawEnd = getRowField(row, 'enddate', 'end', 'expirydate');
+          const rawValue = Number(getRowField(row, 'contractvalue', 'value', 'amount').replace(/[^0-9.-]/g, ''));
+
+          added.push({
+            id: uid('amc'),
+            contractNumber,
+            title: title || contractNumber,
+            customerId: (custKey && customerByName.get(custKey)) || '',
+            vendorId,
+            productId,
+            projectId: (projKey && projectByName.get(projKey)) || '',
+            assetIds,
+            picUserId,
+            startDate: /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : today,
+            endDate: /^\d{4}-\d{2}-\d{2}$/.test(rawEnd) ? rawEnd : nextYear,
+            contractValue: Number.isFinite(rawValue) && getRowField(row, 'contractvalue', 'value', 'amount') !== '' ? rawValue : null,
+            slaTier,
+            status,
+            autoRenew: parseBooleanCell(getRowField(row, 'autorenew', 'renew'), false),
+            notes: getRowField(row, 'notes', 'remark', 'description'),
+            createdAt: now,
+            updatedAt: now,
+          });
+        });
+
+        importedCount = added.length;
+        if (added.length === 0) return prev;
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'amc',
+          'amc_contracts',
+          added.map((a) => a.id).join(','),
+          `Imported ${added.length} AMC contract(s) from Excel`,
+          null,
+          added
+        );
+        return { ...prev, amcContracts: [...added, ...prev.amcContracts], auditLogs: [audit, ...prev.auditLogs] };
+      });
+
+      if (importedCount > 0) {
+        notify(`Imported ${importedCount} AMC contract${importedCount === 1 ? '' : 's'} from Excel`, 'success');
+      } else {
+        notify('No valid AMC contract rows found in spreadsheet.', 'warning');
       }
     },
     [makeAudit, notify]
@@ -3821,6 +4645,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     createProduct,
     updateProduct,
     deleteProduct,
+    createProjectRole,
+    updateProjectRole,
+    deleteProjectRole,
+    createAsset,
+    updateAsset,
+    deleteAsset,
+    createAmcContract,
+    updateAmcContract,
+    deleteAmcContract,
+    renewAmcContract,
     createProject,
     updateProject,
     deleteProject,
@@ -3844,6 +4678,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     toggleLessonCompletion,
     submitQuizAttempt,
     createProductHolding,
+    createProductHoldingsBatch,
     updateProductHolding,
     deleteProductHolding,
     createAccomplishment,
@@ -3852,6 +4687,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     importPositions,
     importStaff,
     importConfigEntities,
+    importAssets,
+    importAmcContracts,
     importProjects,
     importTasks,
     importOnboardingItems,

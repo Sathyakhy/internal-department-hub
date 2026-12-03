@@ -5,6 +5,8 @@ export type ModuleId =
   | 'learning'
   | 'tasks'
   | 'portfolio'
+  | 'assets'
+  | 'amc'
   | 'staff'
   | 'org-chart'
   | 'announcements'
@@ -130,6 +132,80 @@ export interface ProductEntity {
   description: string;
 }
 
+export interface ProjectRoleItem {
+  id: string;
+  name: string;
+  priorityLevel: number; // Higher = higher rank (auto-sorted like Positions)
+  description: string;
+}
+
+export type AssetCategory =
+  | 'Server / Appliance'
+  | 'Network / Security'
+  | 'Workstation / Laptop'
+  | 'Software License'
+  | 'Demo / Lab Unit'
+  | 'Accessory / Other';
+
+export type AssetStatus =
+  | 'Active'
+  | 'In Stock'
+  | 'Under Maintenance'
+  | 'Retired'
+  | 'Decommissioned';
+
+export interface AssetItem {
+  id: string;
+  assetTag: string;
+  name: string;
+  category: AssetCategory;
+  serialNumber: string;
+  model: string;
+  vendorId: string;
+  productId: string;
+  customerId: string;
+  projectId: string;
+  assignedUserId: string;
+  location: string;
+  purchaseDate: string;
+  warrantyEndDate: string;
+  cost: number | null;
+  status: AssetStatus;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AmcStatus =
+  | 'Active'
+  | 'Expiring Soon'
+  | 'Expired'
+  | 'Pending Renewal'
+  | 'Cancelled';
+
+export type AmcCoverageLevel = '24x7' | '8x5 NBD' | 'Preventive + On-Call' | 'Software Support';
+
+export interface AmcContract {
+  id: string;
+  contractNumber: string;
+  title: string;
+  customerId: string;
+  vendorId: string;
+  productId: string;
+  projectId: string;
+  assetIds: string[];
+  picUserId: string;
+  startDate: string;
+  endDate: string;
+  contractValue: number | null;
+  slaTier: AmcCoverageLevel;
+  status: AmcStatus;
+  autoRenew: boolean;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type ProjectPMCategory = 'Internal (eCam)' | 'Customer Contact' | 'Vendor Contact';
 
 export interface ProjectPM {
@@ -141,6 +217,7 @@ export interface ProjectPM {
   phone?: string;
   telegram?: string;
   role?: string;
+  roles?: string[];
   category: ProjectPMCategory;
 }
 
@@ -427,6 +504,9 @@ export interface AppState {
   customers: CustomerEntity[];
   vendors: VendorEntity[];
   products: ProductEntity[];
+  projectRoles: ProjectRoleItem[];
+  assets: AssetItem[];
+  amcContracts: AmcContract[];
   projects: Project[];
   tasks: Task[];
   projectUpdates: ProjectUpdate[];

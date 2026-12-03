@@ -43,8 +43,15 @@ import {
   TaskStatus,
 } from '../../types';
 import { downloadExcelTemplate } from '../../utils/excel';
+import { getStakeholderRoles, sortProjectRolesByRank, sortProjectStakeholdersByRank } from '../../utils/orgSort';
 import { downloadCsv, getTaskScheduleConflicts, isTaskOverdue } from '../../utils/rbac';
+import { matchesText, sortRows, useTableSort } from '../../utils/tableSort';
 import { ExcelImportActions } from '../common/ExcelImportActions';
+import {
+  ColumnFilterInput,
+  ColumnFilterToggleButton,
+  SortableTh,
+} from '../common/SortableTableHeader';
 import { PriorityBadge, ProjectStatusBadge, TaskStatusBadge } from '../common/StatusBadge';
 import { UserAvatar } from '../common/UserAvatar';
 import { MsProjectPlanner } from './MsProjectPlanner';
@@ -61,19 +68,28 @@ type ProjectSubView =
   | 'support-log'
   | 'updates';
 
-const STAKEHOLDER_ROLE_SUGGESTIONS = [
-  'Project Manager',
-  'Lead Engineer',
-  'Presales Consultant',
-  'Solution Architect',
-  'Implementation Engineer',
-  'Support Lead',
-  'Support Engineer',
-  'Project Coordinator',
-  'Account Manager',
-  'Technical Advisor',
-  'Sponsor',
-];
+type ProjectTableSortKey =
+  | 'name'
+  | 'customerProduct'
+  | 'projectType'
+  | 'status'
+  | 'priority'
+  | 'progress'
+  | 'dueDate';
+
+type TaskListSortKey = 'title' | 'assignee' | 'dueDate' | 'priority' | 'status';
+
+type LogSortKey =
+  | 'date1'
+  | 'text1'
+  | 'contact'
+  | 'via'
+  | 'date2'
+  | 'date3'
+  | 'ref'
+  | 'status'
+  | 'pic'
+  | 'remark';
 
 function getTabsForProjectType(type: ProjectType) {
   if (type === 'Presales') {
@@ -187,6 +203,18 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   );
   const [browserCollapsed, setBrowserCollapsed] = useState(false);
 
+  // Project Table Sort & Column Filters
+  const [showProjColFilters, setShowProjColFilters] = useState(false);
+  const [projColFilters, setProjColFilters] = useState({
+    name: '',
+    customerProduct: '',
+    projectType: '',
+    status: '',
+    priority: '',
+    dueDate: '',
+  });
+  const { sort: projSort, requestSort: requestProjSort } = useTableSort<ProjectTableSortKey>(null, 'asc');
+
   // Project Creation & Duplication Modals
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
@@ -199,18 +227,46 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     durationDays: 30,
   });
 
-  // Task Tree State
+  // Task Tree / List State + Sort & Filter
   const [collapsedTaskIds, setCollapsedTaskIds] = useState<Set<string>>(new Set());
   const [quickTaskTitle, setQuickTaskTitle] = useState('');
+  const [taskSearch, setTaskSearch] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState<string>('all');
+  const [taskPriorityFilter, setTaskPriorityFilter] = useState<string>('all');
+  const [taskAssigneeFilter, setTaskAssigneeFilter] = useState<string>('all');
+  const [showTaskColFilters, setShowTaskColFilters] = useState(false);
+  const [taskColFilters, setTaskColFilters] = useState({
+    title: '',
+    assignee: '',
+    dueDate: '',
+    priority: '',
+    status: '',
+  });
+  const { sort: taskSort, requestSort: requestTaskSort } = useTableSort<TaskListSortKey>(null, 'asc');
 
   // Project Updates Form
   const [updateMsg, setUpdateMsg] = useState('');
   const [updateHealth, setUpdateHealth] = useState<ProjectUpdate['healthStatus']>('On Track');
   const [updateStatusDate, setUpdateStatusDate] = useState(new Date().toISOString().slice(0, 10));
 
-  // Type-Specific Log State (Presales / Implement / Support)
+  // Type-Specific Log State (Presales / Implement / Support) + Sort & Column Filter
   const [logSearch, setLogSearch] = useState('');
   const [logStatusFilter, setLogStatusFilter] = useState<string>('all');
+  const [showLogColFilters, setShowLogColFilters] = useState(false);
+  const [logColFilters, setLogColFilters] = useState({
+    date1: '',
+    text1: '',
+    contact: '',
+    via: '',
+    date2: '',
+    date3: '',
+    ref: '',
+    status: '',
+    pic: '',
+    remark: '',
+  });
+  const { sort: logSort, requestSort: requestLogSort } = useTableSort<LogSortKey>(null, 'asc');
+
   const [logModalOpen, setLogModalOpen] = useState(false);
   const [editingLog, setEditingLog] = useState<ProjectLogEntry | null>(null);
   const [logForm, setLogForm] = useState({
@@ -244,6 +300,12 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     implementStatus: 'Planned' as ImplementLogStatus,
   });
 
+  // Ranked configured Project Roles
+  const rankedProjectRoles = useMemo(
+    () => sortProjectRolesByRank(state.projectRoles),
+    [state.projectRoles]
+  );
+
   // Project Create/Edit Form
   const [pForm, setPForm] = useState({
     name: '',
@@ -264,13 +326,15 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     contactId: '',
     name: '',
     email: '',
-    role: '',
+    roles: [] as string[],
+    customRole: '',
   });
+  const [pmRowRoleDrafts, setPmRowRoleDrafts] = useState<Record<string, string>>({});
 
   const filteredProjects = useMemo(() => {
     const pq = pmQuery.trim().toLowerCase();
     const sq = projectQuery.trim().toLowerCase();
-    return accessibleProjects
+    const base = accessibleProjects
       .filter((p) => (includeArchived ? true : !p.archived))
       .filter((p) => (typeFilter === 'all' ? true : (p.projectType ?? 'Implement') === typeFilter))
       .filter((p) => (statusFilter === 'all' ? true : p.status === statusFilter))
@@ -281,7 +345,9 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         const vendName = state.vendors.find((v) => v.id === p.vendorId)?.name.toLowerCase() ?? '';
         const prodName = state.products.find((pr) => pr.id === p.productId)?.name.toLowerCase() ?? '';
         const pmMatch = p.pms.some(
-          (pm) => pm.name.toLowerCase().includes(sq) || (pm.role ?? '').toLowerCase().includes(sq)
+          (pm) =>
+            pm.name.toLowerCase().includes(sq) ||
+            getStakeholderRoles(pm).join(' ').toLowerCase().includes(sq)
         );
         return (
           p.name.toLowerCase().includes(sq) ||
@@ -297,13 +363,44 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
           (pm) =>
             pm.name.toLowerCase().includes(pq) ||
             pm.category.toLowerCase().includes(pq) ||
-            (pm.role ?? '').toLowerCase().includes(pq)
+            getStakeholderRoles(pm).join(' ').toLowerCase().includes(pq)
         );
       })
       .filter((p) => {
         if (!overdueOnly) return true;
         return state.tasks.some((t) => t.projectId === p.id && !t.archived && isTaskOverdue(t));
+      })
+      .filter((p) => {
+        const custName = state.customers.find((c) => c.id === p.customerId)?.name ?? 'Internal';
+        const prodName = state.products.find((pr) => pr.id === p.productId)?.name ?? 'General';
+        if (!matchesText(p.name, projColFilters.name)) return false;
+        if (!matchesText(`${custName} · ${prodName}`, projColFilters.customerProduct)) return false;
+        if (!matchesText(p.projectType ?? 'Implement', projColFilters.projectType)) return false;
+        if (!matchesText(p.status, projColFilters.status)) return false;
+        if (!matchesText(p.priority, projColFilters.priority)) return false;
+        if (!matchesText(p.dueDate, projColFilters.dueDate)) return false;
+        return true;
       });
+
+    if (!projSort.key) return base;
+    const priorityRank: Record<ProjectPriority, number> = { Low: 1, Medium: 2, High: 3, Critical: 4 };
+    return sortRows(base, projSort, {
+      name: (p) => p.name,
+      customerProduct: (p) => {
+        const c = state.customers.find((x) => x.id === p.customerId)?.name ?? '';
+        const pr = state.products.find((x) => x.id === p.productId)?.name ?? '';
+        return `${c} ${pr}`.trim();
+      },
+      projectType: (p) => p.projectType ?? 'Implement',
+      status: (p) => p.status,
+      priority: (p) => priorityRank[p.priority] ?? 0,
+      progress: (p) => {
+        const pts = state.tasks.filter((t) => t.projectId === p.id && !t.archived);
+        if (pts.length === 0) return -1;
+        return Math.round((pts.filter((t) => t.status === 'done').length / pts.length) * 100);
+      },
+      dueDate: (p) => p.dueDate,
+    });
   }, [
     accessibleProjects,
     state.customers,
@@ -317,6 +414,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     projectQuery,
     pmQuery,
     overdueOnly,
+    projColFilters,
+    projSort,
   ]);
 
   const activeProject = useMemo(
@@ -367,7 +466,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   const projectLogs = useMemo(() => {
     if (!activeProject) return [];
     const q = logSearch.trim().toLowerCase();
-    return state.projectLogs
+    const list = state.projectLogs
       .filter((l) => l.projectId === activeProject.id && l.projectType === activeLogType)
       .filter((l) => {
         if (logStatusFilter === 'all') return true;
@@ -391,8 +490,95 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
         ]
           .filter(Boolean)
           .some((val) => val!.toLowerCase().includes(q));
+      })
+      .filter((l) => {
+        const picName = state.users.find((u) => u.id === l.picUserId)?.fullName ?? l.picName ?? '';
+        const date1 =
+          activeLogType === 'Support'
+            ? l.issueDate ?? ''
+            : activeLogType === 'Presales'
+            ? l.logDate ?? ''
+            : l.phase ?? '';
+        const text1 =
+          activeLogType === 'Support'
+            ? l.description ?? ''
+            : activeLogType === 'Presales'
+            ? l.inquiry ?? ''
+            : l.scope ?? '';
+        const contact =
+          activeLogType === 'Support'
+            ? l.raisedByName ?? ''
+            : activeLogType === 'Presales'
+            ? l.customerContactName ?? ''
+            : '';
+        const statusVal =
+          activeLogType === 'Support'
+            ? l.supportStatus ?? 'Open'
+            : activeLogType === 'Presales'
+            ? l.presalesStage ?? 'Discovery'
+            : l.implementStatus ?? 'Planned';
+        const date2 =
+          activeLogType === 'Support'
+            ? l.resolvedDate ?? ''
+            : activeLogType === 'Presales'
+            ? l.demoDate ?? ''
+            : l.targetDate ?? '';
+        const date3 = activeLogType === 'Implement' ? l.uatDate ?? '' : '';
+
+        if (!matchesText(date1, logColFilters.date1)) return false;
+        if (!matchesText(text1, logColFilters.text1)) return false;
+        if (!matchesText(contact, logColFilters.contact)) return false;
+        if (!matchesText(l.via ?? '', logColFilters.via)) return false;
+        if (!matchesText(date2, logColFilters.date2)) return false;
+        if (!matchesText(date3, logColFilters.date3)) return false;
+        if (!matchesText(activeLogType === 'Presales' ? l.quotationRef ?? '' : l.goLiveDate ?? '', logColFilters.ref)) {
+          return false;
+        }
+        if (!matchesText(statusVal, logColFilters.status)) return false;
+        if (!matchesText(picName, logColFilters.pic)) return false;
+        if (!matchesText(l.remark ?? '', logColFilters.remark)) return false;
+        return true;
       });
-  }, [state.projectLogs, activeProject, activeLogType, logSearch, logStatusFilter]);
+
+    if (!logSort.key) return list;
+    return sortRows(list, logSort, {
+      date1: (l) =>
+        activeLogType === 'Support'
+          ? l.issueDate ?? ''
+          : activeLogType === 'Presales'
+          ? l.logDate ?? ''
+          : l.phase ?? '',
+      text1: (l) =>
+        activeLogType === 'Support'
+          ? l.description ?? ''
+          : activeLogType === 'Presales'
+          ? l.inquiry ?? ''
+          : l.scope ?? '',
+      contact: (l) =>
+        activeLogType === 'Support'
+          ? l.raisedByName ?? ''
+          : activeLogType === 'Presales'
+          ? l.customerContactName ?? ''
+          : '',
+      via: (l) => l.via ?? '',
+      date2: (l) =>
+        activeLogType === 'Support'
+          ? l.resolvedDate ?? ''
+          : activeLogType === 'Presales'
+          ? l.demoDate ?? ''
+          : l.targetDate ?? '',
+      date3: (l) => (activeLogType === 'Implement' ? l.uatDate ?? '' : ''),
+      ref: (l) => (activeLogType === 'Presales' ? l.quotationRef ?? '' : l.goLiveDate ?? ''),
+      status: (l) =>
+        activeLogType === 'Support'
+          ? l.supportStatus ?? 'Open'
+          : activeLogType === 'Presales'
+          ? l.presalesStage ?? 'Discovery'
+          : l.implementStatus ?? 'Planned',
+      pic: (l) => state.users.find((u) => u.id === l.picUserId)?.fullName ?? l.picName ?? '',
+      remark: (l) => l.remark ?? '',
+    });
+  }, [state.projectLogs, state.users, activeProject, activeLogType, logSearch, logStatusFilter, logColFilters, logSort]);
 
   const totalProjectLogCount = useMemo(
     () =>
@@ -417,6 +603,50 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     [projectTasks, collapsedTaskIds]
   );
 
+  const hasActiveTaskFilters =
+    taskSearch.trim() !== '' ||
+    taskStatusFilter !== 'all' ||
+    taskPriorityFilter !== 'all' ||
+    taskAssigneeFilter !== 'all' ||
+    Object.values(taskColFilters).some((v) => v.trim() !== '');
+
+  const visibleListTasks = useMemo(() => {
+    const tq = taskSearch.trim().toLowerCase();
+    const filtered = flattenedTasks.filter(({ task }) => {
+      if (taskStatusFilter !== 'all' && task.status !== taskStatusFilter) return false;
+      if (taskPriorityFilter !== 'all' && task.priority !== taskPriorityFilter) return false;
+      if (taskAssigneeFilter !== 'all' && (task.assigneeId ?? '') !== taskAssigneeFilter) return false;
+      const assigneeName = state.users.find((u) => u.id === task.assigneeId)?.fullName ?? '';
+      if (tq && ![task.title, assigneeName, task.priority, task.status].join(' ').toLowerCase().includes(tq)) {
+        return false;
+      }
+      if (!matchesText(task.title, taskColFilters.title)) return false;
+      if (!matchesText(assigneeName, taskColFilters.assignee)) return false;
+      if (!matchesText(task.dueDate, taskColFilters.dueDate)) return false;
+      if (!matchesText(task.priority, taskColFilters.priority)) return false;
+      if (!matchesText(task.status, taskColFilters.status)) return false;
+      return true;
+    });
+    if (!taskSort.key) return filtered;
+    const priorityRank: Record<string, number> = { Low: 1, Medium: 2, High: 3, Critical: 4 };
+    return sortRows(filtered, taskSort, {
+      title: (row) => row.task.title,
+      assignee: (row) => state.users.find((u) => u.id === row.task.assigneeId)?.fullName ?? '',
+      dueDate: (row) => row.task.dueDate,
+      priority: (row) => priorityRank[row.task.priority] ?? 0,
+      status: (row) => row.task.status,
+    });
+  }, [
+    flattenedTasks,
+    taskSearch,
+    taskStatusFilter,
+    taskPriorityFilter,
+    taskAssigneeFilter,
+    taskColFilters,
+    taskSort,
+    state.users,
+  ]);
+
   const toggleCollapse = (taskId: string) => {
     setCollapsedTaskIds((prev) => {
       const next = new Set(prev);
@@ -430,6 +660,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     const defaultCustomerId = state.customers[0]?.id ?? '';
     const defaultVendorId = state.vendors[0]?.id ?? '';
     const defaultProductId = state.products.find((p) => p.vendorId === defaultVendorId)?.id ?? '';
+    const defaultPmRole =
+      rankedProjectRoles.find((r) => r.name.toLowerCase() === 'project manager')?.name ??
+      rankedProjectRoles[0]?.name ??
+      'Project Manager';
     setEditingProject(null);
     setPForm({
       name: '',
@@ -448,7 +682,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
           userId: currentUser.id,
           name: currentUser.fullName,
           email: currentUser.email,
-          role: 'Project Manager',
+          roles: [defaultPmRole],
+          role: defaultPmRole,
           category: 'Internal (eCam)',
         },
       ],
@@ -459,8 +694,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       contactId: '',
       name: '',
       email: '',
-      role: '',
+      roles: [],
+      customRole: '',
     });
+    setPmRowRoleDrafts({});
     setProjectModalOpen(true);
   };
 
@@ -469,6 +706,17 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     const validProductId = vendorProducts.some((p) => p.id === proj.productId)
       ? proj.productId
       : vendorProducts[0]?.id ?? '';
+    const normalizedPms = sortProjectStakeholdersByRank(
+      proj.pms.map((pm) => {
+        const roles = getStakeholderRoles(pm, state.projectRoles);
+        return {
+          ...pm,
+          roles,
+          role: roles.length > 0 ? roles.join(', ') : undefined,
+        };
+      }),
+      state.projectRoles
+    );
     setEditingProject(proj);
     setPForm({
       name: proj.name,
@@ -481,7 +729,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       customerId: proj.customerId,
       vendorId: proj.vendorId,
       productId: validProductId,
-      pms: proj.pms.map((pm) => ({ ...pm })),
+      pms: normalizedPms,
     });
     setPmDraft({
       category: 'Internal (eCam)',
@@ -489,8 +737,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
       contactId: '',
       name: '',
       email: '',
-      role: '',
+      roles: [],
+      customRole: '',
     });
+    setPmRowRoleDrafts({});
     setProjectModalOpen(true);
   };
 
@@ -509,27 +759,99 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
     return [];
   }, [pmDraft.category, pForm.customerId, pForm.vendorId, state.customers, state.vendors]);
 
+  const toggleDraftRole = (roleName: string) => {
+    const trimmed = roleName.trim();
+    if (!trimmed) return;
+    setPmDraft((prev) => {
+      const exists = prev.roles.some((r) => r.toLowerCase() === trimmed.toLowerCase());
+      return {
+        ...prev,
+        roles: exists
+          ? prev.roles.filter((r) => r.toLowerCase() !== trimmed.toLowerCase())
+          : [...prev.roles, trimmed],
+      };
+    });
+  };
+
+  const addCustomRoleToDraft = () => {
+    const trimmed = pmDraft.customRole.trim();
+    if (!trimmed) return;
+    setPmDraft((prev) => {
+      const exists = prev.roles.some((r) => r.toLowerCase() === trimmed.toLowerCase());
+      return {
+        ...prev,
+        roles: exists ? prev.roles : [...prev.roles, trimmed],
+        customRole: '',
+      };
+    });
+  };
+
+  const addRoleToExistingPm = (pmId: string, rawRole: string) => {
+    const trimmed = rawRole.trim();
+    if (!trimmed) return;
+    setPForm((prev) => {
+      const updated = prev.pms.map((pm) => {
+        if (pm.id !== pmId) return pm;
+        const cur = getStakeholderRoles(pm, state.projectRoles);
+        if (cur.some((r) => r.toLowerCase() === trimmed.toLowerCase())) return pm;
+        const nextRoles = getStakeholderRoles(
+          { roles: [...cur, trimmed] },
+          state.projectRoles
+        );
+        return { ...pm, roles: nextRoles, role: nextRoles.join(', ') };
+      });
+      return {
+        ...prev,
+        pms: sortProjectStakeholdersByRank(updated, state.projectRoles),
+      };
+    });
+  };
+
+  const removeRoleFromExistingPm = (pmId: string, roleToRemove: string) => {
+    setPForm((prev) => {
+      const updated = prev.pms.map((pm) => {
+        if (pm.id !== pmId) return pm;
+        const nextRoles = getStakeholderRoles(pm, state.projectRoles).filter(
+          (r) => r.toLowerCase() !== roleToRemove.toLowerCase()
+        );
+        return {
+          ...pm,
+          roles: nextRoles,
+          role: nextRoles.length > 0 ? nextRoles.join(', ') : undefined,
+        };
+      });
+      return {
+        ...prev,
+        pms: sortProjectStakeholdersByRank(updated, state.projectRoles),
+      };
+    });
+  };
+
   const handleAddPmToForm = () => {
-    const customRole = pmDraft.role.trim();
+    const pendingCustom = pmDraft.customRole.trim();
+    const collected = [...pmDraft.roles];
+    if (pendingCustom && !collected.some((r) => r.toLowerCase() === pendingCustom.toLowerCase())) {
+      collected.push(pendingCustom);
+    }
 
     if (pmDraft.category === 'Internal (eCam)') {
       const user = state.users.find((u) => u.id === pmDraft.userId);
       if (!user) return;
+      const finalRoles = getStakeholderRoles({ roles: collected }, state.projectRoles);
+      const nextPm: ProjectPM = {
+        id: `pm-${Date.now()}`,
+        userId: user.id,
+        name: user.fullName,
+        email: user.email,
+        roles: finalRoles,
+        role: finalRoles.length > 0 ? finalRoles.join(', ') : undefined,
+        category: 'Internal (eCam)',
+      };
       setPForm((prev) => ({
         ...prev,
-        pms: [
-          ...prev.pms,
-          {
-            id: `pm-${Date.now()}`,
-            userId: user.id,
-            name: user.fullName,
-            email: user.email,
-            role: customRole || undefined,
-            category: 'Internal (eCam)',
-          },
-        ],
+        pms: sortProjectStakeholdersByRank([...prev.pms, nextPm], state.projectRoles),
       }));
-      setPmDraft((prev) => ({ ...prev, role: '' }));
+      setPmDraft((prev) => ({ ...prev, roles: [], customRole: '' }));
     } else {
       const pickedContact =
         pmDraft.contactId && pmDraft.contactId !== '__custom__'
@@ -537,41 +859,47 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
           : undefined;
 
       if (pickedContact) {
+        const seededRoles =
+          collected.length > 0
+            ? collected
+            : pickedContact.role
+            ? [pickedContact.role]
+            : [];
+        const finalRoles = getStakeholderRoles({ roles: seededRoles }, state.projectRoles);
+        const nextPm: ProjectPM = {
+          id: `pm-${Date.now()}`,
+          contactId: pickedContact.id,
+          name: pickedContact.name,
+          email: pickedContact.email ?? '',
+          phone: pickedContact.phone,
+          telegram: pickedContact.telegram,
+          roles: finalRoles,
+          role: finalRoles.length > 0 ? finalRoles.join(', ') : undefined,
+          category: pmDraft.category,
+        };
         setPForm((prev) => ({
           ...prev,
-          pms: [
-            ...prev.pms,
-            {
-              id: `pm-${Date.now()}`,
-              contactId: pickedContact.id,
-              name: pickedContact.name,
-              email: pickedContact.email ?? '',
-              phone: pickedContact.phone,
-              telegram: pickedContact.telegram,
-              role: customRole || pickedContact.role || undefined,
-              category: pmDraft.category,
-            },
-          ],
+          pms: sortProjectStakeholdersByRank([...prev.pms, nextPm], state.projectRoles),
         }));
-        setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '', role: '' }));
+        setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '', roles: [], customRole: '' }));
         return;
       }
 
       if (!pmDraft.name.trim()) return;
+      const finalRoles = getStakeholderRoles({ roles: collected }, state.projectRoles);
+      const nextPm: ProjectPM = {
+        id: `pm-${Date.now()}`,
+        name: pmDraft.name.trim(),
+        email: pmDraft.email.trim(),
+        roles: finalRoles,
+        role: finalRoles.length > 0 ? finalRoles.join(', ') : undefined,
+        category: pmDraft.category,
+      };
       setPForm((prev) => ({
         ...prev,
-        pms: [
-          ...prev.pms,
-          {
-            id: `pm-${Date.now()}`,
-            name: pmDraft.name.trim(),
-            email: pmDraft.email.trim(),
-            role: customRole || undefined,
-            category: pmDraft.category,
-          },
-        ],
+        pms: sortProjectStakeholdersByRank([...prev.pms, nextPm], state.projectRoles),
       }));
-      setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '', role: '' }));
+      setPmDraft((prev) => ({ ...prev, contactId: '', name: '', email: '', roles: [], customRole: '' }));
     }
   };
 
@@ -887,10 +1215,17 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
   const handleProjectSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editable || !pForm.name.trim()) return;
-    const cleanedPms = pForm.pms.map((pm) => ({
-      ...pm,
-      role: pm.role?.trim() || undefined,
-    }));
+    const cleanedPms = sortProjectStakeholdersByRank(
+      pForm.pms.map((pm) => {
+        const roles = getStakeholderRoles(pm, state.projectRoles);
+        return {
+          ...pm,
+          roles,
+          role: roles.length > 0 ? roles.join(', ') : undefined,
+        };
+      }),
+      state.projectRoles
+    );
     const ecamUserIds = cleanedPms.map((p) => p.userId).filter((x): x is string => Boolean(x));
 
     if (editingProject) {
@@ -1187,6 +1522,23 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {browserMode === 'table' && !browserCollapsed && (
+                <ColumnFilterToggleButton
+                  open={showProjColFilters}
+                  activeCount={Object.values(projColFilters).filter((v) => v.trim() !== '').length}
+                  onToggle={() => setShowProjColFilters((v) => !v)}
+                  onClear={() =>
+                    setProjColFilters({
+                      name: '',
+                      customerProduct: '',
+                      projectType: '',
+                      status: '',
+                      priority: '',
+                      dueDate: '',
+                    })
+                  }
+                />
+              )}
               <div className="flex items-center gap-0.5 p-0.5 bg-neutral-100 dark:bg-zinc-900 rounded-lg border border-neutral-200/70 dark:border-zinc-800">
                 <button
                   type="button"
@@ -1256,6 +1608,14 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                       setPriorityFilter('all');
                       setPmQuery('');
                       setOverdueOnly(false);
+                      setProjColFilters({
+                        name: '',
+                        customerProduct: '',
+                        projectType: '',
+                        status: '',
+                        priority: '',
+                        dueDate: '',
+                      });
                     }}
                     className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
                   >
@@ -1266,17 +1626,41 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] overflow-hidden">
                   <div className="max-h-[340px] overflow-auto">
                     <table className="w-full text-left border-collapse">
-                      <thead className="sticky top-0 z-10 bg-neutral-50 dark:bg-zinc-950 border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                      <thead className="sticky top-0 z-10 bg-neutral-50 dark:bg-zinc-950 border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
                         <tr>
-                          <th className="py-2.5 px-4">Project</th>
-                          <th className="py-2.5 px-3">Customer · Product</th>
-                          <th className="py-2.5 px-3">Type</th>
-                          <th className="py-2.5 px-3">Status</th>
-                          <th className="py-2.5 px-3">Priority</th>
-                          <th className="py-2.5 px-3">Progress</th>
-                          <th className="py-2.5 px-3">Due Date</th>
-                          {editable && <th className="py-2.5 px-4 text-right">Duplicate</th>}
+                          <SortableTh label="Project" sortKey="name" sort={projSort} onSort={requestProjSort} className="py-2.5 px-4" />
+                          <SortableTh label="Customer · Product" sortKey="customerProduct" sort={projSort} onSort={requestProjSort} className="py-2.5 px-3" />
+                          <SortableTh label="Type" sortKey="projectType" sort={projSort} onSort={requestProjSort} className="py-2.5 px-3" />
+                          <SortableTh label="Status" sortKey="status" sort={projSort} onSort={requestProjSort} className="py-2.5 px-3" />
+                          <SortableTh label="Priority" sortKey="priority" sort={projSort} onSort={requestProjSort} className="py-2.5 px-3" />
+                          <SortableTh label="Progress" sortKey="progress" sort={projSort} onSort={requestProjSort} className="py-2.5 px-3" />
+                          <SortableTh label="Due Date" sortKey="dueDate" sort={projSort} onSort={requestProjSort} className="py-2.5 px-3" />
+                          {editable && <th className="py-2.5 px-4 text-right text-neutral-500 dark:text-neutral-400 font-medium">Duplicate</th>}
                         </tr>
+                        {showProjColFilters && (
+                          <tr className="border-t border-neutral-200 dark:border-zinc-800 bg-neutral-100/80 dark:bg-zinc-900">
+                            <th className="py-1.5 px-3">
+                              <ColumnFilterInput value={projColFilters.name} onChange={(v) => setProjColFilters((p) => ({ ...p, name: v }))} placeholder="Project..." />
+                            </th>
+                            <th className="py-1.5 px-2">
+                              <ColumnFilterInput value={projColFilters.customerProduct} onChange={(v) => setProjColFilters((p) => ({ ...p, customerProduct: v }))} placeholder="Customer / Product..." />
+                            </th>
+                            <th className="py-1.5 px-2">
+                              <ColumnFilterInput value={projColFilters.projectType} onChange={(v) => setProjColFilters((p) => ({ ...p, projectType: v }))} placeholder="Type..." />
+                            </th>
+                            <th className="py-1.5 px-2">
+                              <ColumnFilterInput value={projColFilters.status} onChange={(v) => setProjColFilters((p) => ({ ...p, status: v }))} placeholder="Status..." />
+                            </th>
+                            <th className="py-1.5 px-2">
+                              <ColumnFilterInput value={projColFilters.priority} onChange={(v) => setProjColFilters((p) => ({ ...p, priority: v }))} placeholder="Priority..." />
+                            </th>
+                            <th className="py-1.5 px-2" />
+                            <th className="py-1.5 px-2">
+                              <ColumnFilterInput value={projColFilters.dueDate} onChange={(v) => setProjColFilters((p) => ({ ...p, dueDate: v }))} placeholder="YYYY-MM..." />
+                            </th>
+                            {editable && <th className="py-1.5 px-3" />}
+                          </tr>
+                        )}
                       </thead>
                       <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800/80 text-xs">
                         {filteredProjects.map((proj) => {
@@ -1552,21 +1936,24 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                   </span>
                 </div>
 
-                {/* Multi-Category Stakeholders & Roles */}
+                {/* Multi-Category Stakeholders & Roles (Auto-Sorted by Configured Role Rank) */}
                 <div className="flex flex-wrap items-center gap-2 pt-1.5">
-                  {activeProject.pms.map((pm) => (
-                    <span
-                      key={pm.id}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-neutral-200 dark:border-zinc-800 px-2 py-0.5 text-[11px] text-neutral-700 dark:text-neutral-300"
-                    >
-                      <span className="text-sky-600 dark:text-sky-400 font-medium">{pm.category}:</span>
-                      <span>
-                        {pm.name}
-                        {pm.role ? ` — ${pm.role}` : ''}
-                        {pm.telegram ? ` · ${pm.telegram}` : pm.phone ? ` · ${pm.phone}` : ''}
+                  {sortProjectStakeholdersByRank(activeProject.pms, state.projectRoles).map((pm) => {
+                    const rolesList = getStakeholderRoles(pm, state.projectRoles);
+                    return (
+                      <span
+                        key={pm.id}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-neutral-200 dark:border-zinc-800 px-2 py-0.5 text-[11px] text-neutral-700 dark:text-neutral-300"
+                      >
+                        <span className="text-sky-600 dark:text-sky-400 font-medium">{pm.category}:</span>
+                        <span>
+                          {pm.name}
+                          {rolesList.length > 0 ? ` — ${rolesList.join(' · ')}` : ''}
+                          {pm.telegram ? ` · ${pm.telegram}` : pm.phone ? ` · ${pm.phone}` : ''}
+                        </span>
                       </span>
-                    </span>
-                  ))}
+                    );
+                  })}
                   {editable && (
                     <button
                       type="button"
@@ -1702,127 +2089,230 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
 
           {/* SUB-VIEW: TO-DO LIST / RECURSIVE LIST TREE */}
           {effectiveSubView === 'list' && (
-            <div className="divide-y divide-neutral-100 dark:divide-zinc-800">
-              {flattenedTasks.map(({ task, depth, hasChildren }) => {
-                const assignee = state.users.find((u) => u.id === task.assigneeId);
-                const overdue = isTaskOverdue(task);
-                const conflicts = getTaskScheduleConflicts(task, projectTasks);
-                return (
-                  <div
-                    key={task.id}
-                    className={`px-5 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 ${
-                      overdue
-                        ? 'bg-red-50/40 dark:bg-red-500/10 hover:bg-red-50/70 dark:hover:bg-red-500/15'
-                        : 'hover:bg-neutral-50 dark:hover:bg-zinc-900/60'
-                    }`}
-                  >
-                    <div
-                      className="flex items-center gap-2 min-w-0 flex-1"
-                      style={{ paddingLeft: `${depth * 22}px` }}
-                    >
-                      {hasChildren ? (
-                        <button
-                          type="button"
-                          onClick={() => toggleCollapse(task.id)}
-                          className="p-0.5 rounded text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                          aria-label="Toggle subtasks"
-                        >
-                          {collapsedTaskIds.has(task.id) ? (
-                            <ChevronRight className="h-4 w-4" />
-                          ) : (
-                            <ChevronDown className="h-4 w-4" />
-                          )}
-                        </button>
-                      ) : (
-                        <span className="w-5 shrink-0" />
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => onOpenTaskDrawer(task.id)}
-                        className={`text-sm font-medium text-left truncate hover:text-sky-600 dark:hover:text-sky-400 ${
-                          overdue ? 'text-red-700 dark:text-red-400' : 'text-neutral-900 dark:text-neutral-100'
-                        }`}
-                      >
-                        {task.title}
-                      </button>
-
-                      {conflicts.length > 0 && (
-                        <span
-                          title="Schedule conflict: starts before predecessor finishes"
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded px-1.5 py-0.5 shrink-0"
-                        >
-                          <AlertTriangle className="h-3 w-3" />
-                          Conflict
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-3 shrink-0">
-                      {assignee && (
-                        <div className="hidden md:flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-400">
-                          <UserAvatar name={assignee.fullName} avatarUrl={assignee.avatarUrl} size="xs" />
-                          <span className="max-w-[110px] truncate">{assignee.fullName}</span>
-                        </div>
-                      )}
-                      <span
-                        className={`text-xs font-mono-tabular whitespace-nowrap ${
-                          overdue ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-neutral-500'
-                        }`}
-                      >
-                        {task.dueDate}
-                      </span>
-                      <PriorityBadge priority={task.priority} />
-                      {editable ? (
-                        <select
-                          value={task.status}
-                          aria-label={`Status for ${task.title}`}
-                          onChange={(e) => updateTask(task.id, { status: e.target.value as TaskStatus })}
-                          className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-2 py-1 text-xs text-neutral-800 dark:text-neutral-200"
-                        >
-                          <option value="todo">To Do</option>
-                          <option value="in progress">In Progress</option>
-                          <option value="done">Done</option>
-                          <option value="blocked">Blocked</option>
-                        </select>
-                      ) : (
-                        <TaskStatusBadge status={task.status} />
-                      )}
-                      {editable && (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => duplicateTask(task.id)}
-                            title="Duplicate task subtree"
-                            className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                          >
-                            <Copy className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => deleteTask(task.id)}
-                            title="Delete task"
-                            className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-
-              {flattenedTasks.length === 0 && (
-                <div className="p-8 text-center text-sm text-neutral-500 dark:text-neutral-400">
-                  No tasks in this project yet.
+            <div className="space-y-0">
+              <div className="px-5 py-3 border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/70 dark:bg-zinc-950/60 flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[180px] max-w-xs">
+                  <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={taskSearch}
+                    onChange={(e) => setTaskSearch(e.target.value)}
+                    placeholder="Filter tasks..."
+                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black pl-8 pr-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                  />
                 </div>
-              )}
+                <select
+                  value={taskStatusFilter}
+                  onChange={(e) => setTaskStatusFilter(e.target.value)}
+                  className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-700 dark:text-neutral-200"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="todo">To Do</option>
+                  <option value="in progress">In Progress</option>
+                  <option value="done">Done</option>
+                  <option value="blocked">Blocked</option>
+                </select>
+                <select
+                  value={taskPriorityFilter}
+                  onChange={(e) => setTaskPriorityFilter(e.target.value)}
+                  className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-700 dark:text-neutral-200"
+                >
+                  <option value="all">All Priorities</option>
+                  <option value="Critical">Critical</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+                <select
+                  value={taskAssigneeFilter}
+                  onChange={(e) => setTaskAssigneeFilter(e.target.value)}
+                  className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-700 dark:text-neutral-200"
+                >
+                  <option value="all">All Assignees</option>
+                  {state.users.filter((u) => u.isActive).map((u) => (
+                    <option key={u.id} value={u.id}>{u.fullName}</option>
+                  ))}
+                </select>
+                <ColumnFilterToggleButton
+                  open={showTaskColFilters}
+                  activeCount={Object.values(taskColFilters).filter((v) => v.trim() !== '').length}
+                  onToggle={() => setShowTaskColFilters((v) => !v)}
+                  onClear={() => setTaskColFilters({ title: '', assignee: '', dueDate: '', priority: '', status: '' })}
+                />
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
+                      <SortableTh label="Task" sortKey="title" sort={taskSort} onSort={requestTaskSort} className="py-2.5 px-5" />
+                      <SortableTh label="Assignee" sortKey="assignee" sort={taskSort} onSort={requestTaskSort} className="py-2.5 px-3" />
+                      <SortableTh label="Due Date" sortKey="dueDate" sort={taskSort} onSort={requestTaskSort} className="py-2.5 px-3" />
+                      <SortableTh label="Priority" sortKey="priority" sort={taskSort} onSort={requestTaskSort} className="py-2.5 px-3" />
+                      <SortableTh label="Status" sortKey="status" sort={taskSort} onSort={requestTaskSort} className="py-2.5 px-3" />
+                      {editable && <th className="py-2.5 px-5 text-right text-neutral-500 dark:text-neutral-400 font-medium">Actions</th>}
+                    </tr>
+                    {showTaskColFilters && (
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40">
+                        <th className="py-1.5 px-4">
+                          <ColumnFilterInput value={taskColFilters.title} onChange={(v) => setTaskColFilters((p) => ({ ...p, title: v }))} placeholder="Task title..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={taskColFilters.assignee} onChange={(v) => setTaskColFilters((p) => ({ ...p, assignee: v }))} placeholder="Assignee..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={taskColFilters.dueDate} onChange={(v) => setTaskColFilters((p) => ({ ...p, dueDate: v }))} placeholder="YYYY-MM..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={taskColFilters.priority} onChange={(v) => setTaskColFilters((p) => ({ ...p, priority: v }))} placeholder="Priority..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={taskColFilters.status} onChange={(v) => setTaskColFilters((p) => ({ ...p, status: v }))} placeholder="Status..." />
+                        </th>
+                        {editable && <th className="py-1.5 px-4" />}
+                      </tr>
+                    )}
+                  </thead>
+                  <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
+                    {visibleListTasks.map(({ task, depth, hasChildren }) => {
+                      const assignee = state.users.find((u) => u.id === task.assigneeId);
+                      const overdue = isTaskOverdue(task);
+                      const conflicts = getTaskScheduleConflicts(task, projectTasks);
+                      const showTreeIndent = !taskSort.key && !hasActiveTaskFilters;
+                      return (
+                        <tr
+                          key={task.id}
+                          className={
+                            overdue
+                              ? 'bg-red-50/40 dark:bg-red-500/10 hover:bg-red-50/70 dark:hover:bg-red-500/15'
+                              : 'hover:bg-neutral-50 dark:hover:bg-zinc-900/60'
+                          }
+                        >
+                          <td className="py-2.5 px-5 min-w-[220px]">
+                            <div
+                              className="flex items-center gap-2 min-w-0"
+                              style={{ paddingLeft: showTreeIndent ? `${depth * 20}px` : undefined }}
+                            >
+                              {showTreeIndent && hasChildren ? (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleCollapse(task.id)}
+                                  className="p-0.5 rounded text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                                  aria-label="Toggle subtasks"
+                                >
+                                  {collapsedTaskIds.has(task.id) ? (
+                                    <ChevronRight className="h-4 w-4" />
+                                  ) : (
+                                    <ChevronDown className="h-4 w-4" />
+                                  )}
+                                </button>
+                              ) : (
+                                showTreeIndent && <span className="w-5 shrink-0" />
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => onOpenTaskDrawer(task.id)}
+                                className={`text-sm font-medium text-left truncate hover:text-sky-600 dark:hover:text-sky-400 ${
+                                  overdue ? 'text-red-700 dark:text-red-400' : 'text-neutral-900 dark:text-neutral-100'
+                                }`}
+                              >
+                                {task.title}
+                              </button>
+
+                              {conflicts.length > 0 && (
+                                <span
+                                  title="Schedule conflict: starts before predecessor finishes"
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded px-1.5 py-0.5 shrink-0"
+                                >
+                                  <AlertTriangle className="h-3 w-3" />
+                                  Conflict
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {assignee ? (
+                              <div className="flex items-center gap-1.5 text-neutral-600 dark:text-neutral-400">
+                                <UserAvatar name={assignee.fullName} avatarUrl={assignee.avatarUrl} size="xs" />
+                                <span className="max-w-[120px] truncate">{assignee.fullName}</span>
+                              </div>
+                            ) : (
+                              <span className="text-neutral-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`font-mono-tabular ${
+                                overdue ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-neutral-500'
+                              }`}
+                            >
+                              {task.dueDate}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <PriorityBadge priority={task.priority} />
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {editable ? (
+                              <select
+                                value={task.status}
+                                aria-label={`Status for ${task.title}`}
+                                onChange={(e) => updateTask(task.id, { status: e.target.value as TaskStatus })}
+                                className="rounded-md border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-2 py-1 text-xs text-neutral-800 dark:text-neutral-200"
+                              >
+                                <option value="todo">To Do</option>
+                                <option value="in progress">In Progress</option>
+                                <option value="done">Done</option>
+                                <option value="blocked">Blocked</option>
+                              </select>
+                            ) : (
+                              <TaskStatusBadge status={task.status} />
+                            )}
+                          </td>
+                          {editable && (
+                            <td className="py-2.5 px-5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => duplicateTask(task.id)}
+                                  title="Duplicate task subtree"
+                                  className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteTask(task.id)}
+                                  title="Delete task"
+                                  className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                    {visibleListTasks.length === 0 && (
+                      <tr>
+                        <td
+                          colSpan={editable ? 6 : 5}
+                          className="p-8 text-center text-sm text-neutral-500 dark:text-neutral-400"
+                        >
+                          {projectTasks.length === 0 ? 'No tasks in this project yet.' : 'No tasks match the active filters.'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
 
               {editable && (
                 <form
                   onSubmit={handleQuickAddRootTask}
-                  className="p-4 bg-neutral-50 dark:bg-black flex items-center gap-2"
+                  className="p-4 bg-neutral-50 dark:bg-black border-t border-neutral-200 dark:border-zinc-800 flex items-center gap-2"
                 >
                   <input
                     type="text"
@@ -2041,6 +2531,26 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                     )}
                   </select>
 
+                  <ColumnFilterToggleButton
+                    open={showLogColFilters}
+                    activeCount={Object.values(logColFilters).filter((v) => v.trim() !== '').length}
+                    onToggle={() => setShowLogColFilters((v) => !v)}
+                    onClear={() =>
+                      setLogColFilters({
+                        date1: '',
+                        text1: '',
+                        contact: '',
+                        via: '',
+                        date2: '',
+                        date3: '',
+                        ref: '',
+                        status: '',
+                        pic: '',
+                        remark: '',
+                      })
+                    }
+                  />
+
                   <button
                     type="button"
                     onClick={handleExportProjectLogsCsv}
@@ -2073,17 +2583,30 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 {activeLogType === 'Support' && (
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                        <th className="py-2.5 px-3">Issue Date</th>
-                        <th className="py-2.5 px-3">Description</th>
-                        <th className="py-2.5 px-3">Raised By (Customer)</th>
-                        <th className="py-2.5 px-3">Via</th>
-                        <th className="py-2.5 px-3">PIC</th>
-                        <th className="py-2.5 px-3">Status</th>
-                        <th className="py-2.5 px-3">Resolved Date</th>
-                        <th className="py-2.5 px-3">Remark</th>
-                        {editable && <th className="py-2.5 px-3 text-right">Actions</th>}
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
+                        <SortableTh label="Issue Date" sortKey="date1" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Description" sortKey="text1" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Raised By (Customer)" sortKey="contact" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Via" sortKey="via" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="PIC" sortKey="pic" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Status" sortKey="status" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Resolved Date" sortKey="date2" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Remark" sortKey="remark" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        {editable && <th className="py-2.5 px-3 text-right text-neutral-500 dark:text-neutral-400 font-medium">Actions</th>}
                       </tr>
+                      {showLogColFilters && (
+                        <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40">
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.date1} onChange={(v) => setLogColFilters((p) => ({ ...p, date1: v }))} placeholder="Date..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.text1} onChange={(v) => setLogColFilters((p) => ({ ...p, text1: v }))} placeholder="Description..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.contact} onChange={(v) => setLogColFilters((p) => ({ ...p, contact: v }))} placeholder="Customer..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.via} onChange={(v) => setLogColFilters((p) => ({ ...p, via: v }))} placeholder="Via..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.pic} onChange={(v) => setLogColFilters((p) => ({ ...p, pic: v }))} placeholder="PIC..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.status} onChange={(v) => setLogColFilters((p) => ({ ...p, status: v }))} placeholder="Status..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.date2} onChange={(v) => setLogColFilters((p) => ({ ...p, date2: v }))} placeholder="Resolved..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.remark} onChange={(v) => setLogColFilters((p) => ({ ...p, remark: v }))} placeholder="Remark..." /></th>
+                          {editable && <th className="py-1.5 px-2" />}
+                        </tr>
+                      )}
                     </thead>
                     <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
                       {projectLogs.map((entry) => {
@@ -2198,18 +2721,32 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 {activeLogType === 'Presales' && (
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                        <th className="py-2.5 px-3">Log Date</th>
-                        <th className="py-2.5 px-3">Inquiry / Requirement</th>
-                        <th className="py-2.5 px-3">Customer Contact</th>
-                        <th className="py-2.5 px-3">Via</th>
-                        <th className="py-2.5 px-3">Demo Date</th>
-                        <th className="py-2.5 px-3">Quotation / Ref</th>
-                        <th className="py-2.5 px-3">Stage</th>
-                        <th className="py-2.5 px-3">PIC</th>
-                        <th className="py-2.5 px-3">Remark</th>
-                        {editable && <th className="py-2.5 px-3 text-right">Actions</th>}
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
+                        <SortableTh label="Log Date" sortKey="date1" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Inquiry / Requirement" sortKey="text1" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Customer Contact" sortKey="contact" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Via" sortKey="via" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Demo Date" sortKey="date2" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Quotation / Ref" sortKey="ref" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Stage" sortKey="status" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="PIC" sortKey="pic" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Remark" sortKey="remark" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        {editable && <th className="py-2.5 px-3 text-right text-neutral-500 dark:text-neutral-400 font-medium">Actions</th>}
                       </tr>
+                      {showLogColFilters && (
+                        <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40">
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.date1} onChange={(v) => setLogColFilters((p) => ({ ...p, date1: v }))} placeholder="Date..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.text1} onChange={(v) => setLogColFilters((p) => ({ ...p, text1: v }))} placeholder="Inquiry..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.contact} onChange={(v) => setLogColFilters((p) => ({ ...p, contact: v }))} placeholder="Contact..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.via} onChange={(v) => setLogColFilters((p) => ({ ...p, via: v }))} placeholder="Via..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.date2} onChange={(v) => setLogColFilters((p) => ({ ...p, date2: v }))} placeholder="Demo..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.ref} onChange={(v) => setLogColFilters((p) => ({ ...p, ref: v }))} placeholder="Quote..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.status} onChange={(v) => setLogColFilters((p) => ({ ...p, status: v }))} placeholder="Stage..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.pic} onChange={(v) => setLogColFilters((p) => ({ ...p, pic: v }))} placeholder="PIC..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.remark} onChange={(v) => setLogColFilters((p) => ({ ...p, remark: v }))} placeholder="Remark..." /></th>
+                          {editable && <th className="py-1.5 px-2" />}
+                        </tr>
+                      )}
                     </thead>
                     <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
                       {projectLogs.map((entry) => {
@@ -2282,17 +2819,30 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 {activeLogType === 'Implement' && (
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                        <th className="py-2.5 px-3">Phase / Milestone</th>
-                        <th className="py-2.5 px-3">Scope / Deliverable</th>
-                        <th className="py-2.5 px-3">Target Date</th>
-                        <th className="py-2.5 px-3">UAT Date</th>
-                        <th className="py-2.5 px-3">Go-Live Date</th>
-                        <th className="py-2.5 px-3">Status</th>
-                        <th className="py-2.5 px-3">PIC</th>
-                        <th className="py-2.5 px-3">Remark</th>
-                        {editable && <th className="py-2.5 px-3 text-right">Actions</th>}
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
+                        <SortableTh label="Phase / Milestone" sortKey="date1" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Scope / Deliverable" sortKey="text1" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Target Date" sortKey="date2" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="UAT Date" sortKey="date3" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Go-Live Date" sortKey="ref" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Status" sortKey="status" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="PIC" sortKey="pic" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        <SortableTh label="Remark" sortKey="remark" sort={logSort} onSort={requestLogSort} className="py-2.5 px-3" />
+                        {editable && <th className="py-2.5 px-3 text-right text-neutral-500 dark:text-neutral-400 font-medium">Actions</th>}
                       </tr>
+                      {showLogColFilters && (
+                        <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40">
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.date1} onChange={(v) => setLogColFilters((p) => ({ ...p, date1: v }))} placeholder="Phase..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.text1} onChange={(v) => setLogColFilters((p) => ({ ...p, text1: v }))} placeholder="Scope..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.date2} onChange={(v) => setLogColFilters((p) => ({ ...p, date2: v }))} placeholder="Target..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.date3} onChange={(v) => setLogColFilters((p) => ({ ...p, date3: v }))} placeholder="UAT..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.ref} onChange={(v) => setLogColFilters((p) => ({ ...p, ref: v }))} placeholder="Go-Live..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.status} onChange={(v) => setLogColFilters((p) => ({ ...p, status: v }))} placeholder="Status..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.pic} onChange={(v) => setLogColFilters((p) => ({ ...p, pic: v }))} placeholder="PIC..." /></th>
+                          <th className="py-1.5 px-2"><ColumnFilterInput value={logColFilters.remark} onChange={(v) => setLogColFilters((p) => ({ ...p, remark: v }))} placeholder="Remark..." /></th>
+                          {editable && <th className="py-1.5 px-2" />}
+                        </tr>
+                      )}
                     </thead>
                     <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
                       {projectLogs.map((entry) => {
@@ -2552,67 +3102,125 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                 </div>
               </div>
 
-              {/* Multi-Category Project Stakeholders & Roles */}
+              {/* Multi-Category Project Stakeholders & Multiple Roles */}
               <div className="pt-2 border-t border-neutral-100 dark:border-zinc-800 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-medium text-neutral-600 dark:text-neutral-400">
-                    Project Stakeholders &amp; Roles
+                    Project Stakeholders &amp; Roles (Multiple roles supported · Sorted by Project Config rank)
                   </div>
                   <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
                     Internal (eCam) roles sync to each stakeholder&apos;s Portfolio
                   </span>
                 </div>
 
-                <datalist id="stakeholder-role-presets">
-                  {STAKEHOLDER_ROLE_SUGGESTIONS.map((roleOpt) => (
-                    <option key={roleOpt} value={roleOpt} />
-                  ))}
-                </datalist>
-
                 {pForm.pms.length > 0 && (
                   <div className="divide-y divide-neutral-100 dark:divide-zinc-800 rounded-lg border border-neutral-200 dark:border-zinc-800">
-                    {pForm.pms.map((pm) => (
-                      <div key={pm.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="min-w-0 flex items-center gap-1.5">
-                          <span className="font-medium text-sky-600 dark:text-sky-400 whitespace-nowrap">
-                            {pm.category}:
-                          </span>
-                          <span className="font-medium text-neutral-900 dark:text-neutral-100 truncate">
-                            {pm.name}
-                          </span>
+                    {pForm.pms.map((pm) => {
+                      const assignedRoles = getStakeholderRoles(pm, state.projectRoles);
+                      const rowDraft = pmRowRoleDrafts[pm.id] ?? '';
+                      return (
+                        <div key={pm.id} className="px-3 py-2.5 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 flex items-center gap-1.5">
+                              <span className="font-medium text-sky-600 dark:text-sky-400 whitespace-nowrap">
+                                {pm.category}:
+                              </span>
+                              <span className="font-semibold text-neutral-900 dark:text-neutral-100 truncate">
+                                {pm.name}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPForm((prev) => ({ ...prev, pms: prev.pms.filter((x) => x.id !== pm.id) }))
+                              }
+                              className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                              aria-label={`Remove stakeholder ${pm.name}`}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {assignedRoles.length === 0 ? (
+                              <span className="text-[11px] text-neutral-400 italic">No role assigned</span>
+                            ) : (
+                              assignedRoles.map((rName) => (
+                                <span
+                                  key={rName}
+                                  className="inline-flex items-center gap-1 rounded border border-sky-200 dark:border-sky-500/30 bg-sky-50 dark:bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                                >
+                                  <span>{rName}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeRoleFromExistingPm(pm.id, rName)}
+                                    className="text-sky-500 hover:text-red-600 dark:hover:text-red-400"
+                                    aria-label={`Remove role ${rName}`}
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                </span>
+                              ))
+                            )}
+
+                            <select
+                              value=""
+                              aria-label={`Add configured role for ${pm.name}`}
+                              onChange={(e) => {
+                                if (e.target.value) addRoleToExistingPm(pm.id, e.target.value);
+                              }}
+                              className="rounded border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-0.5 text-[11px] text-neutral-700 dark:text-neutral-300"
+                            >
+                              <option value="">+ Add Role...</option>
+                              {rankedProjectRoles
+                                .filter((r) => !assignedRoles.some((ar) => ar.toLowerCase() === r.name.toLowerCase()))
+                                .map((r) => (
+                                  <option key={r.id} value={r.name}>
+                                    {r.name}
+                                  </option>
+                                ))}
+                            </select>
+
+                            <div className="inline-flex items-center gap-1">
+                              <input
+                                type="text"
+                                value={rowDraft}
+                                onChange={(e) =>
+                                  setPmRowRoleDrafts((prev) => ({ ...prev, [pm.id]: e.target.value }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    if (rowDraft.trim()) {
+                                      addRoleToExistingPm(pm.id, rowDraft);
+                                      setPmRowRoleDrafts((prev) => ({ ...prev, [pm.id]: '' }));
+                                    }
+                                  }
+                                }}
+                                placeholder="Custom role..."
+                                className="w-28 rounded border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-0.5 text-[11px] text-neutral-900 dark:text-neutral-100"
+                              />
+                              {rowDraft.trim() && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    addRoleToExistingPm(pm.id, rowDraft);
+                                    setPmRowRoleDrafts((prev) => ({ ...prev, [pm.id]: '' }));
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-sky-600 text-white text-[10px] font-medium"
+                                >
+                                  Add
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5 ml-auto">
-                          <input
-                            type="text"
-                            list="stakeholder-role-presets"
-                            value={pm.role ?? ''}
-                            onChange={(e) => {
-                              const nextRole = e.target.value;
-                              setPForm((prev) => ({
-                                ...prev,
-                                pms: prev.pms.map((x) => (x.id === pm.id ? { ...x, role: nextRole } : x)),
-                              }));
-                            }}
-                            placeholder="Project role (e.g. Lead Engineer)"
-                            className="w-48 rounded-md border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2 py-1 text-xs text-neutral-900 dark:text-neutral-100"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPForm((prev) => ({ ...prev, pms: prev.pms.filter((x) => x.id !== pm.id) }))
-                            }
-                            className="p-1 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
-                            aria-label={`Remove stakeholder ${pm.name}`}
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
-                <div className="space-y-2 rounded-lg border border-neutral-200/80 dark:border-zinc-800/80 bg-neutral-50/60 dark:bg-black/40 p-2.5">
+                <div className="space-y-2.5 rounded-lg border border-neutral-200/80 dark:border-zinc-800/80 bg-neutral-50/60 dark:bg-black/40 p-2.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={pmDraft.category}
@@ -2623,7 +3231,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                           contactId: '',
                           name: '',
                           email: '',
-                          role: '',
+                          roles: [],
+                          customRole: '',
                         })
                       }
                       className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
@@ -2658,7 +3267,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                               setPmDraft((prev) => ({
                                 ...prev,
                                 contactId: cid,
-                                role: picked?.role ?? prev.role,
+                                roles:
+                                  picked?.role && prev.roles.length === 0
+                                    ? [picked.role]
+                                    : prev.roles,
                               }));
                             }}
                             className="flex-1 min-w-[180px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
@@ -2698,32 +3310,74 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({ onOpenTaskDrawer }) 
                     )}
                   </div>
 
+                  {/* Multi-Role Picker Chips from Project Config */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                      Select one or more roles ({pmDraft.roles.length} selected):
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {rankedProjectRoles.map((roleOpt) => {
+                        const selected = pmDraft.roles.some(
+                          (r) => r.toLowerCase() === roleOpt.name.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={roleOpt.id}
+                            type="button"
+                            onClick={() => toggleDraftRole(roleOpt.name)}
+                            className={`px-2 py-1 rounded border text-[11px] font-medium transition-colors ${
+                              selected
+                                ? 'border-sky-600 bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/50'
+                                : 'border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black text-neutral-600 dark:text-neutral-300 hover:border-neutral-300 dark:hover:border-zinc-700'
+                            }`}
+                          >
+                            {selected ? '✓ ' : '+ '}
+                            {roleOpt.name}
+                          </button>
+                        );
+                      })}
+                      {pmDraft.roles
+                        .filter(
+                          (r) =>
+                            !rankedProjectRoles.some(
+                              (pr) => pr.name.toLowerCase() === r.toLowerCase()
+                            )
+                        )
+                        .map((customR) => (
+                          <button
+                            key={customR}
+                            type="button"
+                            onClick={() => toggleDraftRole(customR)}
+                            className="px-2 py-1 rounded border border-sky-600 bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/50 text-[11px] font-medium"
+                          >
+                            ✓ {customR}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label="Preset stakeholder role"
-                      value={STAKEHOLDER_ROLE_SUGGESTIONS.includes(pmDraft.role) ? pmDraft.role : ''}
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          setPmDraft((prev) => ({ ...prev, role: e.target.value }));
-                        }
-                      }}
-                      className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-700 dark:text-neutral-300"
-                    >
-                      <option value="">Preset role suggestions...</option>
-                      {STAKEHOLDER_ROLE_SUGGESTIONS.map((roleOpt) => (
-                        <option key={roleOpt} value={roleOpt}>
-                          {roleOpt}
-                        </option>
-                      ))}
-                    </select>
                     <input
                       type="text"
-                      list="stakeholder-role-presets"
-                      placeholder="Or type custom role (e.g. Security Reviewer)"
-                      value={pmDraft.role}
-                      onChange={(e) => setPmDraft((prev) => ({ ...prev, role: e.target.value }))}
+                      placeholder="Or type custom role and press + Role"
+                      value={pmDraft.customRole}
+                      onChange={(e) => setPmDraft((prev) => ({ ...prev, customRole: e.target.value }))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addCustomRoleToDraft();
+                        }
+                      }}
                       className="flex-1 min-w-[180px] rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
                     />
+                    <button
+                      type="button"
+                      disabled={!pmDraft.customRole.trim()}
+                      onClick={addCustomRoleToDraft}
+                      className="px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black text-xs font-medium text-neutral-700 dark:text-neutral-200 disabled:opacity-40"
+                    >
+                      + Role
+                    </button>
                     <button
                       type="button"
                       onClick={handleAddPmToForm}

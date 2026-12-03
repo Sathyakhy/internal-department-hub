@@ -1,13 +1,21 @@
 import React, { useMemo, useState } from 'react';
-import { Award, Briefcase, Edit2, Mail, Plus, Search, Trash2, UserPlus, X } from 'lucide-react';
+import { Award, Briefcase, Download, Edit2, LayoutGrid, List, Mail, Plus, Search, Trash2, UserPlus, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { PositionHistoryChangeType, PositionHistoryEntry, User } from '../../types';
 import { downloadExcelTemplate } from '../../utils/excel';
 import { sortPositionsByRank, sortUsersByRankAndJoinDate } from '../../utils/orgSort';
+import { downloadCsv } from '../../utils/rbac';
 import { formatMonthYear, formatTenure, hasJoinedOverMonths } from '../../utils/tenure';
 import { ExcelImportActions } from '../common/ExcelImportActions';
 import { ImageUploadField } from '../common/ImageUploadField';
+import {
+  SortableTh,
+  ColumnFilterToggleButton,
+  ColumnFilterInput,
+} from '../common/SortableTableHeader';
 import { UserAvatar } from '../common/UserAvatar';
+import { useTableSort, sortRows, matchesText } from '../../utils/tableSort';
+
 
 function sortHistoryNewestFirst(entries: PositionHistoryEntry[]): PositionHistoryEntry[] {
   return [...entries].sort((a, b) => {
@@ -24,6 +32,31 @@ export const StaffDirectoryView: React.FC = () => {
   const [showInactive, setShowInactive] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
+
+  const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
+  const [deptFilter, setDeptFilter] = useState<string>('all');
+  const [posFilter, setPosFilter] = useState<string>('all');
+  const [showColFilters, setShowColFilters] = useState(false);
+  const [colFilters, setColFilters] = useState({
+    name: '',
+    position: '',
+    department: '',
+    location: '',
+    manager: '',
+    startDate: '',
+    roles: '',
+    status: '',
+  });
+
+  type StaffSortKey = 'rank' | 'name' | 'position' | 'department' | 'location' | 'manager' | 'startDate' | 'status';
+  const { sort, requestSort } = useTableSort<StaffSortKey>('rank', 'asc');
+
+
+  const activeColFilterCount = useMemo(
+    () => Object.values(colFilters).filter((v) => v.trim().length > 0).length,
+    [colFilters]
+  );
+
 
   const [form, setForm] = useState({
     fullName: '',
@@ -110,22 +143,92 @@ export const StaffDirectoryView: React.FC = () => {
     [state.users, state.positions]
   );
 
-  const filteredUsers = useMemo(() => {
+  const processedUsers = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const matched = state.users
-      .filter((u) => (showInactive ? true : u.isActive))
-      .filter((u) => {
-        if (!q) return true;
-        const pos = state.positions.find((p) => p.id === u.positionId);
-        return (
-          u.fullName.toLowerCase().includes(q) ||
-          u.email.toLowerCase().includes(q) ||
-          u.department.toLowerCase().includes(q) ||
-          (pos?.title.toLowerCase().includes(q) ?? false)
-        );
-      });
-    return sortUsersByRankAndJoinDate(matched, state.positions);
-  }, [state.users, state.positions, showInactive, query]);
+    const rows = state.users.map((u) => {
+      const pos = state.positions.find((p) => p.id === u.positionId);
+      const mgr = state.users.find((m) => m.id === u.managerId);
+      const mentor = state.users.find((m) => m.id === u.mentorId);
+      const roleNames = u.roleIds
+        .map((rid) => state.roles.find((r) => r.id === rid)?.name)
+        .filter(Boolean)
+        .join(', ');
+      const statusLabel = u.isActive ? (u.isNewJoiner ? 'Active (New Joiner)' : 'Active') : 'Inactive';
+      const posTitle = pos?.title ?? (u.roleIds.includes('role-admin') ? 'Administrator' : 'Unassigned Position');
+
+      return {
+        user: u,
+        pos,
+        mgr,
+        mentor,
+        roleNames,
+        statusLabel,
+        posTitle,
+        posRank: pos?.priorityLevel ?? 0,
+        mgrName: mgr?.fullName ?? 'Root (None)',
+      };
+    });
+
+    const filtered = rows.filter((r) => {
+      if (!showInactive && !r.user.isActive) return false;
+      if (deptFilter !== 'all' && r.user.department !== deptFilter) return false;
+      if (posFilter !== 'all' && r.user.positionId !== posFilter) return false;
+
+      if (q) {
+        const matches =
+          r.user.fullName.toLowerCase().includes(q) ||
+          r.user.email.toLowerCase().includes(q) ||
+          r.user.department.toLowerCase().includes(q) ||
+          r.posTitle.toLowerCase().includes(q) ||
+          r.user.location.toLowerCase().includes(q) ||
+          r.mgrName.toLowerCase().includes(q);
+        if (!matches) return false;
+      }
+
+      if (!matchesText(r.user.fullName + ' ' + r.user.email, colFilters.name)) return false;
+      if (!matchesText(r.posTitle, colFilters.position)) return false;
+      if (!matchesText(r.user.department, colFilters.department)) return false;
+      if (!matchesText(r.user.location, colFilters.location)) return false;
+      if (!matchesText(r.mgrName, colFilters.manager)) return false;
+      if (!matchesText(r.user.startDate, colFilters.startDate)) return false;
+      if (!matchesText(r.roleNames, colFilters.roles)) return false;
+      if (!matchesText(r.statusLabel, colFilters.status)) return false;
+
+      return true;
+    });
+
+    if (sort.key === 'rank' || !sort.key) {
+      const sortedUsers = sortUsersByRankAndJoinDate(filtered.map((r) => r.user), state.positions);
+      const userMap = new Map(filtered.map((r) => [r.user.id, r]));
+      const result = sortedUsers.map((u) => userMap.get(u.id)!).filter(Boolean);
+      return sort.direction === 'desc' ? result.reverse() : result;
+    }
+
+    return sortRows(filtered, sort, {
+      rank: (item) => item.posRank,
+      name: (item) => item.user.fullName,
+      position: (item) => item.posTitle,
+      department: (item) => item.user.department,
+      location: (item) => item.user.location,
+      manager: (item) => item.mgrName,
+      startDate: (item) => item.user.startDate,
+      status: (item) => item.statusLabel,
+    });
+  }, [
+    state.users,
+    state.positions,
+    state.roles,
+    showInactive,
+    deptFilter,
+    posFilter,
+    query,
+    colFilters,
+    sort,
+  ]);
+
+
+  const filteredUsers = useMemo(() => processedUsers.map((r) => r.user), [processedUsers]);
+
 
   const openCreateModal = () => {
     setEditingUser(null);
@@ -355,79 +458,187 @@ export const StaffDirectoryView: React.FC = () => {
   return (
     <div className="space-y-4">
       {/* Toolbar */}
-      <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 flex-1">
-          <div className="relative flex-1 min-w-[220px] max-w-sm">
-            <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search name, email, position..."
-              className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100"
+      <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[260px]">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search name, email, position..."
+                className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100"
+              />
+            </div>
+
+            <select
+              value={deptFilter}
+              onChange={(e) => setDeptFilter(e.target.value)}
+              className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+            >
+              <option value="all">All Departments ({existingDepartments.length})</option>
+              {existingDepartments.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={posFilter}
+              onChange={(e) => setPosFilter(e.target.value)}
+              className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+            >
+              <option value="all">All Positions ({rankedPositions.length})</option>
+              {rankedPositions.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.title} ({p.level})
+                </option>
+              ))}
+            </select>
+
+            <label className="inline-flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showInactive}
+                onChange={(e) => setShowInactive(e.target.checked)}
+                className="rounded border-neutral-300 accent-sky-600"
+              />
+              <span>Include inactive</span>
+            </label>
+
+            <ColumnFilterToggleButton
+              open={showColFilters}
+              activeCount={activeColFilterCount}
+              onToggle={() => setShowColFilters((v) => !v)}
+              onClear={() =>
+                setColFilters({
+                  name: '',
+                  position: '',
+                  department: '',
+                  location: '',
+                  manager: '',
+                  startDate: '',
+                  roles: '',
+                  status: '',
+                })
+              }
             />
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showInactive}
-              onChange={(e) => setShowInactive(e.target.checked)}
-              className="rounded border-neutral-300 accent-sky-600"
-            />
-            <span>Include inactive profiles</span>
-          </label>
-        </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* View Mode Toggle */}
+            <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-zinc-900 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setViewMode('cards')}
+                className={`p-1.5 rounded-md text-xs font-medium transition-colors ${
+                  viewMode === 'cards'
+                    ? 'bg-white dark:bg-zinc-800 text-neutral-900 dark:text-neutral-100 shadow-sm'
+                    : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
+                }`}
+                title="Cards View"
+              >
+                <LayoutGrid className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('table')}
+                className={`p-1.5 rounded-md text-xs font-medium transition-colors ${
+                  viewMode === 'table'
+                    ? 'bg-white dark:bg-zinc-800 text-neutral-900 dark:text-neutral-100 shadow-sm'
+                    : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
+                }`}
+                title="Table View"
+              >
+                <List className="h-4 w-4" />
+              </button>
+            </div>
 
-        {editable && (
-          <div className="flex items-center gap-2">
-            <ExcelImportActions
-              templateTitle="Download Staff Excel Template (.xlsx)"
-              importTitle="Import Staff from Excel (.xlsx / .csv)"
-              onDownloadTemplate={() =>
-                downloadExcelTemplate('staff-import-template.xlsx', 'Staff', [
-                  { header: 'Full Name', example: 'Sokha Dara', width: 22 },
-                  { header: 'Email', example: 'sokha.dara@ecamsolution.com', width: 30 },
-                  { header: 'Position Title', example: 'Senior Engineer', width: 22 },
-                  { header: 'Department', example: 'Engineering', width: 18 },
-                  { header: 'Manager Email', example: 'chansathya.khy@ecamsolution.com', width: 30 },
-                  { header: 'Mentor Email', example: '', width: 26 },
-                  { header: 'Start Date', example: new Date().toISOString().slice(0, 10), width: 14 },
-                  { header: 'Location', example: 'Phnom Penh HQ', width: 18 },
-                  { header: 'Phone', example: '+855 12 345 678', width: 18 },
-                  { header: 'Roles', example: 'Staff Member', width: 20 },
-                  { header: 'Is Active', example: true, width: 12 },
-                  { header: 'Is New Joiner', example: true, width: 14 },
-                ])
-              }
-              onImportRows={importStaff}
-              onError={(msg) => notify(msg, 'error')}
-            />
             <button
               type="button"
-              onClick={openCreateModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium whitespace-nowrap"
+              onClick={() => {
+                const headers = [
+                  'Full Name',
+                  'Email',
+                  'Position',
+                  'Department',
+                  'Location',
+                  'Phone',
+                  'Manager',
+                  'Mentor',
+                  'Start Date',
+                  'Tenure',
+                  'Roles',
+                  'Status',
+                ];
+                const rows = processedUsers.map((r) => [
+                  r.user.fullName,
+                  r.user.email,
+                  r.posTitle,
+                  r.user.department,
+                  r.user.location,
+                  r.user.phone || '',
+                  r.mgrName,
+                  r.mentor?.fullName || '',
+                  r.user.startDate || '',
+                  r.user.startDate ? formatTenure(r.user.startDate) : '',
+                  r.roleNames,
+                  r.statusLabel,
+                ]);
+                downloadCsv('staff-directory.csv', headers, rows);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-zinc-900"
             >
-              <UserPlus className="h-4 w-4" />
-              <span>Add Staff Member</span>
+              <Download className="h-4 w-4" />
+              <span>Export CSV</span>
             </button>
+
+
+            {editable && (
+              <>
+                <ExcelImportActions
+                  templateTitle="Download Staff Excel Template (.xlsx)"
+                  importTitle="Import Staff from Excel (.xlsx / .csv)"
+                  onDownloadTemplate={() =>
+                    downloadExcelTemplate('staff-import-template.xlsx', 'Staff', [
+                      { header: 'Full Name', example: 'Sokha Dara', width: 22 },
+                      { header: 'Email', example: 'sokha.dara@ecamsolution.com', width: 30 },
+                      { header: 'Position Title', example: 'Senior Engineer', width: 22 },
+                      { header: 'Department', example: 'Engineering', width: 18 },
+                      { header: 'Manager Email', example: 'chansathya.khy@ecamsolution.com', width: 30 },
+                      { header: 'Mentor Email', example: '', width: 26 },
+                      { header: 'Start Date', example: new Date().toISOString().slice(0, 10), width: 14 },
+                      { header: 'Location', example: 'Phnom Penh HQ', width: 18 },
+                      { header: 'Phone', example: '+855 12 345 678', width: 18 },
+                      { header: 'Roles', example: 'Staff Member', width: 20 },
+                      { header: 'Is Active', example: true, width: 12 },
+                      { header: 'Is New Joiner', example: true, width: 14 },
+                    ])
+                  }
+                  onImportRows={importStaff}
+                  onError={(msg) => notify(msg, 'error')}
+                />
+                <button
+                  type="button"
+                  onClick={openCreateModal}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium whitespace-nowrap"
+                >
+                  <UserPlus className="h-4 w-4" />
+                  <span>Add Staff Member</span>
+                </button>
+              </>
+            )}
           </div>
-        )}
+        </div>
       </div>
 
-      {/* Staff Grid */}
-      {filteredUsers.length > 0 ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {filteredUsers.map((user) => {
-            const pos = state.positions.find((p) => p.id === user.positionId);
-            const mgr = state.users.find((u) => u.id === user.managerId);
-            const mentor = state.users.find((u) => u.id === user.mentorId);
-            const roleNames = user.roleIds
-              .map((rid) => state.roles.find((r) => r.id === rid)?.name)
-              .filter(Boolean)
-              .join(', ');
-
-            return (
+      {/* Staff View: Cards or Table */}
+      {processedUsers.length > 0 ? (
+        viewMode === 'cards' ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {processedUsers.map(({ user, pos, mgr, mentor, roleNames }) => (
               <div
                 key={user.id}
                 className={`rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-5 flex flex-col justify-between ${
@@ -498,12 +709,227 @@ export const StaffDirectoryView: React.FC = () => {
                   </span>
                 </div>
               </div>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  <SortableTh
+                    label="Staff Member"
+                    sortKey="name"
+                    sort={sort}
+                    onSort={requestSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Position"
+                    sortKey="position"
+                    sort={sort}
+                    onSort={requestSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Department"
+                    sortKey="department"
+                    sort={sort}
+                    onSort={requestSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Location"
+                    sortKey="location"
+                    sort={sort}
+                    onSort={requestSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Manager"
+                    sortKey="manager"
+                    sort={sort}
+                    onSort={requestSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Start Date / Tenure"
+                    sortKey="startDate"
+                    sort={sort}
+                    onSort={requestSort}
+                    className="py-3 px-4"
+                  />
+                  <th className="py-3 px-4 font-medium">Roles</th>
+                  <SortableTh
+                    label="Status"
+                    sortKey="status"
+                    sort={sort}
+                    onSort={requestSort}
+                    className="py-3 px-4"
+                  />
+                  {editable && <th className="py-3 px-4 text-right font-medium">Actions</th>}
+                </tr>
+                {showColFilters && (
+                  <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/60 dark:bg-zinc-900/40">
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.name}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, name: val }))}
+                        placeholder="Filter name/email..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.position}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, position: val }))}
+                        placeholder="Filter position..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.department}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, department: val }))}
+                        placeholder="Filter department..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.location}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, location: val }))}
+                        placeholder="Filter location..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.manager}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, manager: val }))}
+                        placeholder="Filter manager..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.startDate}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, startDate: val }))}
+                        placeholder="Filter start date..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.roles}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, roles: val }))}
+                        placeholder="Filter roles..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={colFilters.status}
+                        onChange={(val) => setColFilters((prev) => ({ ...prev, status: val }))}
+                        placeholder="Filter status..."
+                      />
+                    </th>
+                    {editable && <th className="p-2" />}
+                  </tr>
+                )}
+              </thead>
+              <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-sm">
+                {processedUsers.map(({ user, pos, mgr, roleNames, statusLabel, posTitle }) => (
+                  <tr
+                    key={user.id}
+                    className={`hover:bg-neutral-50 dark:hover:bg-zinc-900/60 transition-colors ${
+                      !user.isActive ? 'opacity-65' : ''
+                    }`}
+                  >
+                    <td className="py-3 px-4">
+                      <div className="flex items-center gap-2.5">
+                        <UserAvatar name={user.fullName} avatarUrl={user.avatarUrl} size="sm" />
+                        <div className="min-w-0">
+                          <span className="font-medium text-neutral-900 dark:text-neutral-100 block truncate">
+                            {user.fullName}
+                          </span>
+                          <span className="text-[11px] text-neutral-400 block font-mono-tabular truncate">
+                            {user.email}
+                          </span>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-xs">
+                      <span className="font-medium text-neutral-900 dark:text-neutral-100 block">
+                        {posTitle}
+                      </span>
+                      {pos?.level && (
+                        <span className="text-[11px] text-neutral-400 block font-mono-tabular">
+                          {pos.level} · Rank {pos.priorityLevel}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-xs text-neutral-700 dark:text-neutral-300">
+                      {user.department}
+                    </td>
+                    <td className="py-3 px-4 text-xs text-neutral-700 dark:text-neutral-300">
+                      {user.location || '—'}
+                    </td>
+                    <td className="py-3 px-4 text-xs">
+                      {mgr ? (
+                        <div className="flex items-center gap-1.5">
+                          <UserAvatar name={mgr.fullName} avatarUrl={mgr.avatarUrl} size="xs" />
+                          <span className="text-neutral-800 dark:text-neutral-200 truncate">{mgr.fullName}</span>
+                        </div>
+                      ) : (
+                        <span className="text-neutral-400">Root (None)</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-xs font-mono-tabular text-neutral-600 dark:text-neutral-400">
+                      <div>{user.startDate || '—'}</div>
+                      {user.startDate && (
+                        <div className="text-[11px] text-neutral-400">{formatTenure(user.startDate)}</div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-xs text-neutral-600 dark:text-neutral-400 max-w-[160px] truncate">
+                      {roleNames || '—'}
+                    </td>
+                    <td className="py-3 px-4 text-xs">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          user.isActive
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-400'
+                            : 'bg-neutral-100 text-neutral-600 dark:bg-zinc-800 dark:text-neutral-400'
+                        }`}
+                      >
+                        {statusLabel}
+                      </span>
+                    </td>
+                    {editable && (
+                      <td className="py-3 px-4 text-right">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(user)}
+                            className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-zinc-900"
+                            aria-label={`Edit ${user.fullName}`}
+                          >
+                            <Edit2 className="h-3.5 w-3.5" />
+                          </button>
+                          {user.id !== currentUser.id && (
+                            <button
+                              type="button"
+                              onClick={() => deleteStaff(user.id)}
+                              className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
+                              aria-label={`Delete ${user.fullName}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
       ) : (
         <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-10 text-center text-sm text-neutral-500 dark:text-neutral-400">
-          No staff members match your search.
+          No staff members match your search or filter criteria.
         </div>
       )}
 
@@ -759,7 +1185,14 @@ export const StaffDirectoryView: React.FC = () => {
                     onChange={(avatarUrl) => setForm({ ...form, avatarUrl })}
                     emptyHint="Using colored initials avatar"
                     previewAspect="square"
-                    optimizeOptions={{ maxWidth: 400, maxHeight: 400, quality: 0.85 }}
+                    previewFit="cover"
+                    optimizeOptions={{
+                      maxWidth: 400,
+                      maxHeight: 400,
+                      quality: 0.88,
+                      squareCoverCrop: true,
+                      trimBorder: true,
+                    }}
                     onError={(msg) => notify(msg, 'error')}
                   />
                 </div>

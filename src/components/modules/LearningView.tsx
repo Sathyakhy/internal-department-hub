@@ -44,6 +44,13 @@ import { sanitizeLessonHtml, stripHtmlToText } from '../../utils/sanitizeHtml';
 import { ImageUploadField } from '../common/ImageUploadField';
 import { RichTextLessonEditor } from '../common/RichTextLessonEditor';
 import { UserAvatar } from '../common/UserAvatar';
+import {
+  SortableTh,
+  ColumnFilterToggleButton,
+  ColumnFilterInput,
+} from '../common/SortableTableHeader';
+import { useTableSort, sortRows, matchesText } from '../../utils/tableSort';
+
 
 type LmsTab = 'catalog' | 'builder' | 'reporting';
 
@@ -219,6 +226,100 @@ export const LearningView: React.FC = () => {
       ).sort((a, b) => a.localeCompare(b)),
     [state.users]
   );
+
+  // Tab 3: LMS Reporting filters and table sort
+  const [reportingSearch, setReportingSearch] = useState('');
+  const [reportingCourseFilter, setReportingCourseFilter] = useState('all');
+  const [reportingStatusFilter, setReportingStatusFilter] = useState<'all' | 'certified' | 'in-progress'>('all');
+  const [showReportingColFilters, setShowReportingColFilters] = useState(false);
+  const [reportingColFilters, setReportingColFilters] = useState({
+    user: '',
+    course: '',
+    progress: '',
+    score: '',
+    status: '',
+  });
+
+  type RepSortKey = 'user' | 'course' | 'progress' | 'score' | 'status';
+  const { sort: repSort, requestSort: handleRepSort } = useTableSort<RepSortKey>('user', 'asc');
+
+
+  const activeReportingColFilterCount = useMemo(
+    () => Object.values(reportingColFilters).filter((v) => v.trim().length > 0).length,
+    [reportingColFilters]
+  );
+
+  const reportingRows = useMemo(() => {
+    const raw = state.enrollments.map((enr) => {
+      const user = state.users.find((u) => u.id === enr.userId);
+      const course = state.courses.find((c) => c.id === enr.courseId);
+      const total = course ? course.modules.reduce((acc, m) => acc + m.lessons.length, 0) : 0;
+      const pct = total > 0 ? Math.round((enr.completedLessonIds.length / total) * 100) : 100;
+      const best = enr.quizAttempts.length > 0 ? Math.max(...enr.quizAttempts.map((a) => a.score)) : null;
+      const statusLabel = enr.passed ? `Certified (${enr.completedAt?.slice(0, 10) || ''})` : 'In Progress';
+      const progressText = `${enr.completedLessonIds.length}/${total} (${pct}%)`;
+      const scoreText = best !== null ? `${best}%` : '—';
+
+      return {
+        enr,
+        user,
+        course,
+        userName: user?.fullName || 'Staff',
+        userEmail: user?.email || '',
+        courseTitle: course?.title || 'Unknown Course',
+        courseCategory: course?.category || 'General',
+        progressPct: pct,
+        progressText,
+        bestScore: best,
+        scoreText,
+        statusLabel,
+        passed: enr.passed,
+      };
+    });
+
+    const filtered = raw.filter((row) => {
+      if (reportingCourseFilter !== 'all' && row.course?.id !== reportingCourseFilter) return false;
+      if (reportingStatusFilter === 'certified' && !row.passed) return false;
+      if (reportingStatusFilter === 'in-progress' && row.passed) return false;
+
+      if (reportingSearch.trim()) {
+        const q = reportingSearch.trim().toLowerCase();
+        const m =
+          row.userName.toLowerCase().includes(q) ||
+          row.userEmail.toLowerCase().includes(q) ||
+          row.courseTitle.toLowerCase().includes(q) ||
+          row.statusLabel.toLowerCase().includes(q);
+        if (!m) return false;
+      }
+
+      if (!matchesText(row.userName, reportingColFilters.user)) return false;
+      if (!matchesText(row.courseTitle, reportingColFilters.course)) return false;
+      if (!matchesText(row.progressText, reportingColFilters.progress)) return false;
+      if (!matchesText(row.scoreText, reportingColFilters.score)) return false;
+      if (!matchesText(row.statusLabel, reportingColFilters.status)) return false;
+
+      return true;
+    });
+
+    return sortRows(filtered, repSort, {
+      user: (row) => row.userName,
+      course: (row) => row.courseTitle,
+      progress: (row) => row.progressPct,
+      score: (row) => row.bestScore ?? -1,
+      status: (row) => row.statusLabel,
+    });
+  }, [
+    state.enrollments,
+    state.users,
+    state.courses,
+    reportingCourseFilter,
+    reportingStatusFilter,
+    reportingSearch,
+    reportingColFilters,
+    repSort,
+  ]);
+
+
 
   const isCourseAssignedToCurrentUser = (course: Course): boolean => {
     const assignedUsers = course.assignedUserIds ?? [];
@@ -2402,71 +2503,261 @@ export const LearningView: React.FC = () => {
 
       {/* TAB 3: LMS REPORTING */}
       {tab === 'reporting' && editable && (
-        <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                <th className="py-3 px-4">Staff Member</th>
-                <th className="py-3 px-4">Course</th>
-                <th className="py-3 px-4">Lesson Completion</th>
-                <th className="py-3 px-4">Best Quiz Score</th>
-                <th className="py-3 px-4">Certification</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-sm">
-              {state.enrollments.map((enr) => {
-                const user = state.users.find((u) => u.id === enr.userId);
-                const course = state.courses.find((c) => c.id === enr.courseId);
-                const total = course ? course.modules.reduce((acc, m) => acc + m.lessons.length, 0) : 0;
-                const pct = total > 0 ? Math.round((enr.completedLessonIds.length / total) * 100) : 100;
-                const best =
-                  enr.quizAttempts.length > 0 ? Math.max(...enr.quizAttempts.map((a) => a.score)) : null;
+        <div className="space-y-3">
+          {/* Reporting Toolbar */}
+          <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[260px]">
+              <div className="relative flex-1 min-w-[200px] max-w-sm">
+                <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={reportingSearch}
+                  onChange={(e) => setReportingSearch(e.target.value)}
+                  placeholder="Search staff, course, status..."
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100"
+                />
+              </div>
 
-                return (
-                  <tr key={enr.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2.5">
-                        <UserAvatar
-                          name={user?.fullName ?? 'Staff'}
-                          avatarUrl={user?.avatarUrl}
-                          size="xs"
-                        />
-                        <span className="font-medium text-neutral-900 dark:text-neutral-100">
-                          {user?.fullName}
+              <select
+                value={reportingCourseFilter}
+                onChange={(e) => setReportingCourseFilter(e.target.value)}
+                className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+              >
+                <option value="all">All Courses ({state.courses.length})</option>
+                {state.courses.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.title}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={reportingStatusFilter}
+                onChange={(e) => setReportingStatusFilter(e.target.value as typeof reportingStatusFilter)}
+                className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+              >
+                <option value="all">All Certifications</option>
+                <option value="certified">Certified Only</option>
+                <option value="in-progress">In Progress Only</option>
+              </select>
+
+              <ColumnFilterToggleButton
+                open={showReportingColFilters}
+                activeCount={activeReportingColFilterCount}
+                onToggle={() => setShowReportingColFilters((v) => !v)}
+                onClear={() =>
+                  setReportingColFilters({
+                    user: '',
+                    course: '',
+                    progress: '',
+                    score: '',
+                    status: '',
+                  })
+                }
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const headers = [
+                    'Staff Member',
+                    'Email',
+                    'Course',
+                    'Category',
+                    'Completed Lessons',
+                    'Total Lessons',
+                    'Progress Pct',
+                    'Best Quiz Score Pct',
+                    'Certification Status',
+                    'Completion Date',
+                  ];
+                  const rows = reportingRows.map((r) => [
+                    r.userName,
+                    r.userEmail,
+                    r.courseTitle,
+                    r.courseCategory,
+                    r.enr.completedLessonIds.length,
+                    r.course?.modules.reduce((acc, m) => acc + m.lessons.length, 0) ?? 0,
+                    `${r.progressPct}%`,
+                    r.scoreText,
+                    r.statusLabel,
+                    r.enr.completedAt ? r.enr.completedAt.slice(0, 10) : '',
+                  ]);
+                  downloadCsv('lms-reporting.csv', headers, rows);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-zinc-900"
+              >
+                <Download className="h-4 w-4" />
+                <span>Export CSV ({reportingRows.length})</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+                  <SortableTh
+                    label="Staff Member"
+                    sortKey="user"
+                    sort={repSort}
+                    onSort={handleRepSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Course"
+                    sortKey="course"
+                    sort={repSort}
+                    onSort={handleRepSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Lesson Completion"
+                    sortKey="progress"
+                    sort={repSort}
+                    onSort={handleRepSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Best Quiz Score"
+                    sortKey="score"
+                    sort={repSort}
+                    onSort={handleRepSort}
+                    className="py-3 px-4"
+                  />
+                  <SortableTh
+                    label="Certification"
+                    sortKey="status"
+                    sort={repSort}
+                    onSort={handleRepSort}
+                    className="py-3 px-4"
+                  />
+                </tr>
+                {showReportingColFilters && (
+                  <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/60 dark:bg-zinc-900/40">
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={reportingColFilters.user}
+                        onChange={(val) => setReportingColFilters((prev) => ({ ...prev, user: val }))}
+                        placeholder="Filter staff..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={reportingColFilters.course}
+                        onChange={(val) => setReportingColFilters((prev) => ({ ...prev, course: val }))}
+                        placeholder="Filter course..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={reportingColFilters.progress}
+                        onChange={(val) => setReportingColFilters((prev) => ({ ...prev, progress: val }))}
+                        placeholder="Filter progress..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={reportingColFilters.score}
+                        onChange={(val) => setReportingColFilters((prev) => ({ ...prev, score: val }))}
+                        placeholder="Filter score..."
+                      />
+                    </th>
+                    <th className="p-2">
+                      <ColumnFilterInput
+                        value={reportingColFilters.status}
+                        onChange={(val) => setReportingColFilters((prev) => ({ ...prev, status: val }))}
+                        placeholder="Filter status..."
+                      />
+                    </th>
+                  </tr>
+                )}
+              </thead>
+              <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-sm">
+                {reportingRows.map(({ enr, user, course, progressPct, bestScore, statusLabel }) => {
+                  const total = course ? course.modules.reduce((acc, m) => acc + m.lessons.length, 0) : 0;
+
+                  return (
+                    <tr key={enr.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2.5">
+                          <UserAvatar
+                            name={user?.fullName ?? 'Staff'}
+                            avatarUrl={user?.avatarUrl}
+                            size="xs"
+                          />
+                          <div>
+                            <span className="font-medium text-neutral-900 dark:text-neutral-100 block">
+                              {user?.fullName ?? 'Staff'}
+                            </span>
+                            <span className="text-[11px] text-neutral-400 block font-mono-tabular">
+                              {user?.email}
+                            </span>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-xs text-neutral-700 dark:text-neutral-300">
+                        <span className="font-medium text-neutral-900 dark:text-neutral-100 block">
+                          {course?.title ?? 'Unknown Course'}
                         </span>
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-xs text-neutral-700 dark:text-neutral-300">
-                      {course?.title}
-                    </td>
-                    <td className="py-3 px-4 font-mono-tabular text-xs">
-                      {enr.completedLessonIds.length}/{total} ({pct}%)
-                    </td>
-                    <td className="py-3 px-4 font-mono-tabular text-xs">
-                      {best !== null ? `${best}%` : '—'}
-                    </td>
-                    <td className="py-3 px-4 text-xs">
-                      {enr.passed ? (
-                        <span className="text-amber-600 dark:text-amber-400 font-semibold">
-                          Certified ({enr.completedAt?.slice(0, 10)})
+                        <span className="text-[11px] text-neutral-400 block">
+                          {course?.category}
                         </span>
-                      ) : (
-                        <span className="text-neutral-500">In Progress</span>
-                      )}
+                      </td>
+                      <td className="py-3 px-4 font-mono-tabular text-xs">
+                        <div className="flex items-center gap-2">
+                          <div className="w-16 h-1.5 rounded-full bg-neutral-100 dark:bg-zinc-800 overflow-hidden shrink-0">
+                            <div
+                              className="h-full bg-sky-500 rounded-full"
+                              style={{ width: `${Math.min(100, Math.max(0, progressPct))}%` }}
+                            />
+                          </div>
+                          <span>
+                            {enr.completedLessonIds.length}/{total} ({progressPct}%)
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 font-mono-tabular text-xs">
+                        {bestScore !== null ? (
+                          <span
+                            className={
+                              bestScore >= (course?.quiz.passingScore ?? 70)
+                                ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                : 'text-neutral-600 dark:text-neutral-400'
+                            }
+                          >
+                            {bestScore}%
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-xs">
+                        {enr.passed ? (
+                          <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold">
+                            <Award className="h-3.5 w-3.5 shrink-0" />
+                            {statusLabel}
+                          </span>
+                        ) : (
+                          <span className="text-neutral-500">In Progress</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+
+                {reportingRows.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-10 px-4 text-center text-sm text-neutral-500 dark:text-neutral-400">
+                      No course enrollments match the selected filters.
                     </td>
                   </tr>
-                );
-              })}
-
-              {state.enrollments.length === 0 && (
-                <tr>
-                  <td colSpan={5} className="py-10 px-4 text-center text-sm text-neutral-500 dark:text-neutral-400">
-                    No course enrollments recorded yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

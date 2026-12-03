@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Building2,
   Edit2,
   Package,
   Plus,
+  Search,
+  ShieldCheck,
   Trash2,
   Truck,
   Users,
@@ -12,9 +14,18 @@ import {
 import { useAppStore } from '../../store/useAppStore';
 import { ExternalContact } from '../../types';
 import { downloadExcelTemplate } from '../../utils/excel';
+import { getStakeholderRoles, sortProjectRolesByRank } from '../../utils/orgSort';
+import { matchesText, sortRows, useTableSort } from '../../utils/tableSort';
 import { ExcelImportActions } from '../common/ExcelImportActions';
+import {
+  ColumnFilterInput,
+  ColumnFilterToggleButton,
+  SortableTh,
+} from '../common/SortableTableHeader';
 
-type ConfigTab = 'customers' | 'vendors' | 'products';
+type ConfigTab = 'customers' | 'vendors' | 'products' | 'project-roles';
+type MainSortKey = 'name' | 'secondary' | 'tertiary' | 'extra';
+type ContactSortKey = 'name' | 'role' | 'phone' | 'telegram' | 'email' | 'notes';
 
 const EMPTY_CONTACT_DRAFT = {
   id: '',
@@ -24,6 +35,13 @@ const EMPTY_CONTACT_DRAFT = {
   telegram: '',
   email: '',
   notes: '',
+};
+
+const EMPTY_COL_FILTERS = {
+  name: '',
+  secondary: '',
+  tertiary: '',
+  extra: '',
 };
 
 export const ProjectConfigView: React.FC = () => {
@@ -39,12 +57,19 @@ export const ProjectConfigView: React.FC = () => {
     createProduct,
     updateProduct,
     deleteProduct,
+    createProjectRole,
+    updateProjectRole,
+    deleteProjectRole,
     importConfigEntities,
     notify,
   } = useAppStore();
 
   const editable = canEdit('project-config');
   const [tab, setTab] = useState<ConfigTab>('customers');
+  const [search, setSearch] = useState('');
+  const [showColFilters, setShowColFilters] = useState(false);
+  const [colFilters, setColFilters] = useState(EMPTY_COL_FILTERS);
+  const { sort, requestSort, setSort } = useTableSort<MainSortKey>(null, 'asc');
 
   // Add/Edit Entity Modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -59,12 +84,30 @@ export const ProjectConfigView: React.FC = () => {
     id: string;
   } | null>(null);
   const [contactDraft, setContactDraft] = useState(EMPTY_CONTACT_DRAFT);
+  const [contactSearch, setContactSearch] = useState('');
+  const [showContactColFilters, setShowContactColFilters] = useState(false);
+  const [contactColFilters, setContactColFilters] = useState({
+    name: '',
+    role: '',
+    phone: '',
+    telegram: '',
+    email: '',
+    notes: '',
+  });
+  const { sort: contactSort, requestSort: requestContactSort } = useTableSort<ContactSortKey>('name', 'asc');
+
+  const handleTabChange = (nextTab: ConfigTab) => {
+    setTab(nextTab);
+    setSearch('');
+    setColFilters(EMPTY_COL_FILTERS);
+    setSort({ key: null, direction: 'asc' });
+  };
 
   const openCreate = () => {
     setEditingId(null);
     setForm({
       name: '',
-      secondary: tab === 'products' ? state.vendors[0]?.id ?? '' : '',
+      secondary: tab === 'products' ? state.vendors[0]?.id ?? '' : tab === 'project-roles' ? '50' : '',
       tertiary: '',
     });
     setModalContacts([]);
@@ -112,7 +155,6 @@ export const ProjectConfigView: React.FC = () => {
     e.preventDefault();
     if (!editable || !form.name.trim()) return;
 
-    // Auto-include any pending typed contact inside the entity modal so users never lose unsaved contact input
     let finalContacts = modalContacts;
     if (modalContactDraft.name.trim()) {
       const pending: ExternalContact = {
@@ -147,6 +189,15 @@ export const ProjectConfigView: React.FC = () => {
         contacts: finalContacts,
       };
       editingId ? updateVendor(editingId, payload) : createVendor(payload);
+    } else if (tab === 'project-roles') {
+      const rawRank = Number(form.secondary);
+      const priorityLevel = Number.isFinite(rawRank) ? Math.max(1, Math.min(200, Math.round(rawRank))) : 50;
+      const payload = {
+        name: form.name.trim(),
+        priorityLevel,
+        description: form.tertiary.trim(),
+      };
+      editingId ? updateProjectRole(editingId, payload) : createProjectRole(payload);
     } else {
       if (!form.secondary) {
         notify('Please link this product to a Vendor.', 'warning');
@@ -171,6 +222,9 @@ export const ProjectConfigView: React.FC = () => {
   const openStaffManager = (kind: 'customers' | 'vendors', id: string) => {
     setStaffModalTarget({ kind, id });
     setContactDraft(EMPTY_CONTACT_DRAFT);
+    setContactSearch('');
+    setShowContactColFilters(false);
+    setContactColFilters({ name: '', role: '', phone: '', telegram: '', email: '', notes: '' });
   };
 
   const handleSaveStaffContact = (e: React.FormEvent) => {
@@ -222,34 +276,190 @@ export const ProjectConfigView: React.FC = () => {
   const labels = {
     customers: {
       title: 'Customers',
+      singular: 'Customer',
       sLabel: 'Industry (Optional)',
       tLabel: 'Contact Email (Optional)',
       sHeader: 'Industry',
       tHeader: 'Contact Email',
+      extraHeader: 'Staff Contacts',
       Icon: Building2,
     },
     vendors: {
       title: 'Vendors',
+      singular: 'Vendor',
       sLabel: 'Specialty (Optional)',
       tLabel: 'Support Email (Optional)',
       sHeader: 'Specialty',
       tHeader: 'Support Email',
+      extraHeader: 'Staff Contacts',
       Icon: Truck,
     },
     products: {
       title: 'Products',
+      singular: 'Product',
       sLabel: 'Vendor',
-      tLabel: 'Description',
+      tLabel: 'Category',
       sHeader: 'Vendor',
-      tHeader: 'Description',
+      tHeader: 'Category',
+      extraHeader: '',
       Icon: Package,
+    },
+    'project-roles': {
+      title: 'Project Roles',
+      singular: 'Project Role',
+      sLabel: 'Priority Rank (1-100)',
+      tLabel: 'Description (Optional)',
+      sHeader: 'Priority Rank',
+      tHeader: 'Projects Using',
+      extraHeader: 'Description',
+      Icon: ShieldCheck,
     },
   }[tab];
 
+  const roleUsageCountMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const proj of state.projects) {
+      if (proj.archived) continue;
+      const rolesInProject = new Set<string>();
+      for (const pm of proj.pms) {
+        for (const r of getStakeholderRoles(pm)) {
+          rolesInProject.add(r.toLowerCase());
+        }
+      }
+      for (const rKey of rolesInProject) {
+        counts.set(rKey, (counts.get(rKey) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [state.projects]);
+
+  const activeColFilterCount = Object.values(colFilters).filter((v) => v.trim() !== '').length;
+
+  const filteredCustomers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = state.customers.filter((c) => {
+      const staffText = (c.contacts ?? []).map((x) => `${x.name} ${x.role ?? ''}`).join(' ');
+      if (q && ![c.name, c.industry, c.contactEmail, staffText].join(' ').toLowerCase().includes(q)) {
+        return false;
+      }
+      if (!matchesText(c.name, colFilters.name)) return false;
+      if (!matchesText(c.industry, colFilters.secondary)) return false;
+      if (!matchesText(c.contactEmail, colFilters.tertiary)) return false;
+      if (!matchesText(staffText || String((c.contacts ?? []).length), colFilters.extra)) return false;
+      return true;
+    });
+    return sortRows(list, sort, {
+      name: (c) => c.name,
+      secondary: (c) => c.industry,
+      tertiary: (c) => c.contactEmail,
+      extra: (c) => (c.contacts ?? []).length,
+    });
+  }, [state.customers, search, colFilters, sort]);
+
+  const filteredVendors = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = state.vendors.filter((v) => {
+      const staffText = (v.contacts ?? []).map((x) => `${x.name} ${x.role ?? ''}`).join(' ');
+      if (q && ![v.name, v.specialty, v.contactEmail, staffText].join(' ').toLowerCase().includes(q)) {
+        return false;
+      }
+      if (!matchesText(v.name, colFilters.name)) return false;
+      if (!matchesText(v.specialty, colFilters.secondary)) return false;
+      if (!matchesText(v.contactEmail, colFilters.tertiary)) return false;
+      if (!matchesText(staffText || String((v.contacts ?? []).length), colFilters.extra)) return false;
+      return true;
+    });
+    return sortRows(list, sort, {
+      name: (v) => v.name,
+      secondary: (v) => v.specialty,
+      tertiary: (v) => v.contactEmail,
+      extra: (v) => (v.contacts ?? []).length,
+    });
+  }, [state.vendors, search, colFilters, sort]);
+
+  const vendorNameMap = useMemo(
+    () => new Map(state.vendors.map((v) => [v.id, v.name])),
+    [state.vendors]
+  );
+
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = state.products.filter((p) => {
+      const vName = vendorNameMap.get(p.vendorId) ?? '';
+      if (q && ![p.name, vName, p.description].join(' ').toLowerCase().includes(q)) {
+        return false;
+      }
+      if (!matchesText(p.name, colFilters.name)) return false;
+      if (!matchesText(vName, colFilters.secondary)) return false;
+      if (!matchesText(p.description, colFilters.tertiary)) return false;
+      return true;
+    });
+    return sortRows(list, sort, {
+      name: (p) => p.name,
+      secondary: (p) => vendorNameMap.get(p.vendorId) ?? '',
+      tertiary: (p) => p.description,
+      extra: () => '',
+    });
+  }, [state.products, vendorNameMap, search, colFilters, sort]);
+
+  const filteredProjectRoles = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const ranked = sortProjectRolesByRank(state.projectRoles).filter((r) => {
+      const usageCount = roleUsageCountMap.get(r.name.trim().toLowerCase()) ?? 0;
+      if (q && ![r.name, String(r.priorityLevel), r.description].join(' ').toLowerCase().includes(q)) {
+        return false;
+      }
+      if (!matchesText(r.name, colFilters.name)) return false;
+      if (!matchesText(String(r.priorityLevel), colFilters.secondary)) return false;
+      if (!matchesText(String(usageCount), colFilters.tertiary)) return false;
+      if (!matchesText(r.description, colFilters.extra)) return false;
+      return true;
+    });
+    if (!sort.key) return ranked;
+    return sortRows(ranked, sort, {
+      name: (r) => r.name,
+      secondary: (r) => r.priorityLevel,
+      tertiary: (r) => roleUsageCountMap.get(r.name.trim().toLowerCase()) ?? 0,
+      extra: (r) => r.description,
+    });
+  }, [state.projectRoles, roleUsageCountMap, search, colFilters, sort]);
+
+  const filteredModalContacts = useMemo(() => {
+    const contacts = activeStaffEntity?.contacts ?? [];
+    const q = contactSearch.trim().toLowerCase();
+    const list = contacts.filter((c) => {
+      if (
+        q &&
+        ![c.name, c.role ?? '', c.phone ?? '', c.telegram ?? '', c.email ?? '', c.notes ?? '']
+          .join(' ')
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      if (!matchesText(c.name, contactColFilters.name)) return false;
+      if (!matchesText(c.role, contactColFilters.role)) return false;
+      if (!matchesText(c.phone, contactColFilters.phone)) return false;
+      if (!matchesText(c.telegram, contactColFilters.telegram)) return false;
+      if (!matchesText(c.email, contactColFilters.email)) return false;
+      if (!matchesText(c.notes, contactColFilters.notes)) return false;
+      return true;
+    });
+    return sortRows(list, contactSort, {
+      name: (c) => c.name,
+      role: (c) => c.role ?? '',
+      phone: (c) => c.phone ?? '',
+      telegram: (c) => c.telegram ?? '',
+      email: (c) => c.email ?? '',
+      notes: (c) => c.notes ?? '',
+    });
+  }, [activeStaffEntity, contactSearch, contactColFilters, contactSort]);
+
   const isEmpty =
-    (tab === 'customers' && state.customers.length === 0) ||
-    (tab === 'vendors' && state.vendors.length === 0) ||
-    (tab === 'products' && state.products.length === 0);
+    (tab === 'customers' && filteredCustomers.length === 0) ||
+    (tab === 'vendors' && filteredVendors.length === 0) ||
+    (tab === 'products' && filteredProducts.length === 0) ||
+    (tab === 'project-roles' && filteredProjectRoles.length === 0);
 
   const renderStaffPreview = (contacts: ExternalContact[] = []) => {
     if (contacts.length === 0) {
@@ -268,89 +478,157 @@ export const ProjectConfigView: React.FC = () => {
     );
   };
 
+  const tabItems: { id: ConfigTab; label: string; count: number }[] = [
+    { id: 'customers', label: 'Customers', count: state.customers.length },
+    { id: 'vendors', label: 'Vendors', count: state.vendors.length },
+    { id: 'products', label: 'Products', count: state.products.length },
+    { id: 'project-roles', label: 'Project Roles', count: state.projectRoles.length },
+  ];
+
+  const colSpanCount =
+    tab === 'products'
+      ? editable
+        ? 4
+        : 3
+      : editable
+      ? 5
+      : 4;
+
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-zinc-900 rounded-lg">
-          {(['customers', 'vendors', 'products'] as const).map((t) => (
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-neutral-100 dark:bg-zinc-900 rounded-lg">
+          {tabItems.map((t) => (
             <button
-              key={t}
+              key={t.id}
               type="button"
-              onClick={() => setTab(t)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md capitalize transition-colors ${
-                tab === t
+              onClick={() => handleTabChange(t.id)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                tab === t.id
                   ? 'bg-white dark:bg-black text-neutral-900 dark:text-neutral-100 shadow-sm'
                   : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
               }`}
             >
-              {t}
+              <span>{t.label}</span>
+              <span className="ml-1.5 font-mono-tabular text-[11px] text-neutral-400">({t.count})</span>
             </button>
           ))}
         </div>
 
-        {editable && (
-          <div className="flex items-center gap-2">
-            <ExcelImportActions
-              templateTitle={`Download ${labels.title} Excel Template (.xlsx)`}
-              importTitle={`Import ${labels.title} from Excel (.xlsx / .csv)`}
-              onDownloadTemplate={() => {
-                if (tab === 'customers') {
-                  downloadExcelTemplate('customers-import-template.xlsx', 'Customers', [
-                    { header: 'Name', example: 'Acme Logistics', width: 24 },
-                    { header: 'Industry', example: 'Supply Chain', width: 20 },
-                    { header: 'Contact Email', example: '', width: 28 },
-                  ]);
-                } else if (tab === 'vendors') {
-                  downloadExcelTemplate('vendors-import-template.xlsx', 'Vendors', [
-                    { header: 'Name', example: 'CloudNet Partners', width: 24 },
-                    { header: 'Specialty', example: 'Cloud Infrastructure', width: 22 },
-                    { header: 'Support Email', example: '', width: 28 },
-                  ]);
-                } else {
-                  downloadExcelTemplate('products-import-template.xlsx', 'Products', [
-                    { header: 'Name', example: 'Fleet Core Suite', width: 24 },
-                    {
-                      header: 'Vendor',
-                      example: state.vendors[0]?.name ?? 'Cloud Infrastructure Provider',
-                      width: 28,
-                    },
-                    {
-                      header: 'Description',
-                      example: 'Primary telemetry & fleet management platform',
-                      width: 40,
-                    },
-                  ]);
-                }
-              }}
-              onImportRows={(rows) => importConfigEntities(tab, rows)}
-              onError={(msg) => notify(msg, 'error')}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px]">
+            <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={`Search ${labels.title.toLowerCase()}...`}
+              className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black pl-8 pr-3 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 focus:outline-none focus:border-sky-500"
             />
-            <button
-              type="button"
-              onClick={openCreate}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium whitespace-nowrap"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Add {labels.title.slice(0, -1)}</span>
-            </button>
           </div>
-        )}
+          <ColumnFilterToggleButton
+            open={showColFilters}
+            activeCount={activeColFilterCount}
+            onToggle={() => setShowColFilters((v) => !v)}
+            onClear={() => setColFilters(EMPTY_COL_FILTERS)}
+          />
+          {editable && (
+            <>
+              <ExcelImportActions
+                templateTitle={`Download ${labels.title} Excel Template (.xlsx)`}
+                importTitle={`Import ${labels.title} from Excel (.xlsx / .csv)`}
+                onDownloadTemplate={() => {
+                  if (tab === 'customers') {
+                    downloadExcelTemplate('customers-import-template.xlsx', 'Customers', [
+                      { header: 'Name', example: 'Acme Logistics', width: 24 },
+                      { header: 'Industry', example: 'Supply Chain', width: 20 },
+                      { header: 'Contact Email', example: '', width: 28 },
+                    ]);
+                  } else if (tab === 'vendors') {
+                    downloadExcelTemplate('vendors-import-template.xlsx', 'Vendors', [
+                      { header: 'Name', example: 'CloudNet Partners', width: 24 },
+                      { header: 'Specialty', example: 'Cloud Infrastructure', width: 22 },
+                      { header: 'Support Email', example: '', width: 28 },
+                    ]);
+                  } else if (tab === 'project-roles') {
+                    downloadExcelTemplate('project-roles-import-template.xlsx', 'Project Roles', [
+                      { header: 'Name', example: 'Security Auditor', width: 24 },
+                      { header: 'Priority Rank', example: 72, width: 16 },
+                      { header: 'Description', example: 'Performs pre-go-live security review and compliance sign-off', width: 42 },
+                    ]);
+                  } else {
+                    downloadExcelTemplate('products-import-template.xlsx', 'Products', [
+                      { header: 'Name', example: 'Fleet Core Suite', width: 24 },
+                      {
+                        header: 'Vendor',
+                        example: state.vendors[0]?.name ?? 'Cloud Infrastructure Provider',
+                        width: 28,
+                      },
+                      {
+                        header: 'Category',
+                        example: 'Hardware Security / Telemetry',
+                        width: 30,
+                      },
+                    ]);
+                  }
+                }}
+                onImportRows={(rows) => importConfigEntities(tab, rows)}
+                onError={(msg) => notify(msg, 'error')}
+              />
+              <button
+                type="button"
+                onClick={openCreate}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium whitespace-nowrap"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add {labels.singular}</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
+
+      {tab === 'project-roles' && (
+        <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40 px-4 py-2.5 text-xs text-neutral-600 dark:text-neutral-400">
+          Project Roles are automatically ranked from highest to lowest Priority Rank (like Positions Catalog) when assigning and displaying project stakeholders.
+        </div>
+      )}
 
       <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
-            <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-              <th className="py-3 px-4">Name</th>
-              <th className="py-3 px-4">{labels.sHeader}</th>
-              <th className="py-3 px-4">{labels.tHeader}</th>
-              {tab !== 'products' && <th className="py-3 px-4">Staff Contacts</th>}
-              {editable && <th className="py-3 px-4 text-right">Actions</th>}
+            <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
+              <SortableTh label={tab === 'project-roles' ? 'Role Name' : 'Name'} sortKey="name" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh label={labels.sHeader} sortKey="secondary" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh label={labels.tHeader} sortKey="tertiary" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              {tab !== 'products' && (
+                <SortableTh label={labels.extraHeader} sortKey="extra" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              )}
+              {editable && <th className="py-3 px-4 text-right text-neutral-500 dark:text-neutral-400 font-medium">Actions</th>}
             </tr>
+            {showColFilters && (
+              <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40">
+                <th className="py-2 px-3">
+                  <ColumnFilterInput value={colFilters.name} onChange={(v) => setColFilters((p) => ({ ...p, name: v }))} placeholder="Filter name..." />
+                </th>
+                <th className="py-2 px-3">
+                  <ColumnFilterInput value={colFilters.secondary} onChange={(v) => setColFilters((p) => ({ ...p, secondary: v }))} placeholder={`Filter ${labels.sHeader.toLowerCase()}...`} />
+                </th>
+                <th className="py-2 px-3">
+                  <ColumnFilterInput value={colFilters.tertiary} onChange={(v) => setColFilters((p) => ({ ...p, tertiary: v }))} placeholder={`Filter ${labels.tHeader.toLowerCase()}...`} />
+                </th>
+                {tab !== 'products' && (
+                  <th className="py-2 px-3">
+                    <ColumnFilterInput value={colFilters.extra} onChange={(v) => setColFilters((p) => ({ ...p, extra: v }))} placeholder={`Filter ${labels.extraHeader.toLowerCase()}...`} />
+                  </th>
+                )}
+                {editable && <th className="py-2 px-3" />}
+              </tr>
+            )}
           </thead>
           <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-sm">
             {tab === 'customers' &&
-              state.customers.map((c) => {
+              filteredCustomers.map((c) => {
                 const contacts = c.contacts ?? [];
                 return (
                   <tr key={c.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
@@ -399,7 +677,7 @@ export const ProjectConfigView: React.FC = () => {
               })}
 
             {tab === 'vendors' &&
-              state.vendors.map((v) => {
+              filteredVendors.map((v) => {
                 const contacts = v.contacts ?? [];
                 return (
                   <tr key={v.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
@@ -448,8 +726,8 @@ export const ProjectConfigView: React.FC = () => {
               })}
 
             {tab === 'products' &&
-              state.products.map((p) => {
-                const vendorName = state.vendors.find((v) => v.id === p.vendorId)?.name;
+              filteredProducts.map((p) => {
+                const vendorName = vendorNameMap.get(p.vendorId);
                 return (
                   <tr key={p.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
                     <td className="py-3 px-4 font-medium text-neutral-900 dark:text-neutral-100">{p.name}</td>
@@ -481,13 +759,57 @@ export const ProjectConfigView: React.FC = () => {
                 );
               })}
 
+            {tab === 'project-roles' &&
+              filteredProjectRoles.map((role) => {
+                const usageCount = roleUsageCountMap.get(role.name.trim().toLowerCase()) ?? 0;
+                return (
+                  <tr key={role.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
+                    <td className="py-3 px-4 font-medium text-neutral-900 dark:text-neutral-100 flex items-center gap-2 whitespace-nowrap">
+                      <ShieldCheck className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <span>{role.name}</span>
+                    </td>
+                    <td className="py-3 px-4 font-mono-tabular text-xs font-semibold text-amber-600 dark:text-amber-400">
+                      {role.priorityLevel}
+                    </td>
+                    <td className="py-3 px-4 font-mono-tabular text-xs text-neutral-600 dark:text-neutral-300">
+                      {usageCount}
+                    </td>
+                    <td className="py-3 px-4 text-xs text-neutral-500 dark:text-neutral-400 max-w-md">
+                      {role.description || '—'}
+                    </td>
+                    {editable && (
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openEdit(role.id, role.name, String(role.priorityLevel), role.description)
+                          }
+                          className="p-1.5 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                          aria-label={`Edit ${role.name}`}
+                        >
+                          <Edit2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteProjectRole(role.id)}
+                          className="p-1.5 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                          aria-label={`Delete ${role.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+
             {isEmpty && (
               <tr>
                 <td
-                  colSpan={tab === 'products' ? (editable ? 4 : 3) : editable ? 5 : 4}
+                  colSpan={colSpanCount}
                   className="py-10 px-4 text-center text-sm text-neutral-500 dark:text-neutral-400"
                 >
-                  No {labels.title.toLowerCase()} added yet.
+                  No {labels.title.toLowerCase()} found.
                 </td>
               </tr>
             )}
@@ -495,14 +817,14 @@ export const ProjectConfigView: React.FC = () => {
         </table>
       </div>
 
-      {/* Add / Edit Customer, Vendor, or Product Modal */}
+      {/* Add / Edit Entity Modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div className="fixed inset-0 bg-black/65" onClick={() => setModalOpen(false)} />
           <div className="relative z-10 w-full max-w-2xl rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shadow-2xl max-h-[90vh] flex flex-col">
             <div className="px-6 py-4 border-b border-neutral-200 dark:border-zinc-800 flex items-center justify-between">
               <h3 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
-                {editingId ? `Edit ${labels.title.slice(0, -1)}` : `Add ${labels.title.slice(0, -1)}`}
+                {editingId ? `Edit ${labels.singular}` : `Add ${labels.singular}`}
               </h3>
               <button
                 type="button"
@@ -518,20 +840,31 @@ export const ProjectConfigView: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
-                    Name <span className="text-red-500">*</span>
+                    {tab === 'project-roles' ? 'Role Name' : 'Name'} <span className="text-red-500">*</span>
                   </label>
                   <input
                     required
                     type="text"
                     value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
-                    placeholder={tab === 'customers' ? 'e.g. Acme Corp' : tab === 'vendors' ? 'e.g. AWS Partner' : 'Product name'}
+                    placeholder={
+                      tab === 'customers'
+                        ? 'e.g. Acme Corp'
+                        : tab === 'vendors'
+                        ? 'e.g. AWS Partner'
+                        : tab === 'project-roles'
+                        ? 'e.g. Solution Architect'
+                        : 'Product name'
+                    }
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
-                    {labels.sLabel} {tab === 'products' && <span className="text-red-500">*</span>}
+                    {labels.sLabel}{' '}
+                    {(tab === 'products' || tab === 'project-roles') && (
+                      <span className="text-red-500">*</span>
+                    )}
                   </label>
                   {tab === 'products' ? (
                     <select
@@ -547,6 +880,16 @@ export const ProjectConfigView: React.FC = () => {
                         </option>
                       ))}
                     </select>
+                  ) : tab === 'project-roles' ? (
+                    <input
+                      required
+                      type="number"
+                      min={1}
+                      max={200}
+                      value={form.secondary}
+                      onChange={(e) => setForm({ ...form, secondary: e.target.value })}
+                      className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                    />
                   ) : (
                     <input
                       type="text"
@@ -567,26 +910,46 @@ export const ProjectConfigView: React.FC = () => {
                   </label>
                   <input
                     required={tab === 'products'}
-                    type={tab === 'products' ? 'text' : 'email'}
+                    type={tab === 'products' || tab === 'project-roles' ? 'text' : 'email'}
+                    list={tab === 'products' ? 'product-category-suggestions' : undefined}
                     value={form.tertiary}
                     onChange={(e) => setForm({ ...form, tertiary: e.target.value })}
-                    placeholder={tab === 'products' ? 'Short description' : 'Optional email'}
+                    placeholder={
+                      tab === 'products'
+                        ? 'e.g. HSM / PKI / Cloud / Security'
+                        : tab === 'project-roles'
+                        ? 'Short description'
+                        : 'Optional email'
+                    }
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
                   />
+                  {tab === 'products' && (
+                    <datalist id="product-category-suggestions">
+                      {Array.from(
+                        new Set(
+                          state.products
+                            .map((p) => p.description?.trim())
+                            .filter((c): c is string => Boolean(c))
+                        )
+                      )
+                        .sort((a, b) => a.localeCompare(b))
+                        .map((cat) => (
+                          <option key={cat} value={cat} />
+                        ))}
+                    </datalist>
+                  )}
                 </div>
               </div>
 
-              {tab !== 'products' && (
+              {(tab === 'customers' || tab === 'vendors') && (
                 <div className="pt-4 border-t border-neutral-200 dark:border-zinc-800 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h4 className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
-                        Staff Contacts ({modalContacts.length})
-                      </h4>
-                      <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                        Log people at this {tab === 'customers' ? 'customer' : 'vendor'} so you can pick them as Project PIC or Support contacts.
-                      </p>
-                    </div>
+                  <div>
+                    <h4 className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                      Staff Contacts ({modalContacts.length})
+                    </h4>
+                    <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                      Log people at this {tab === 'customers' ? 'customer' : 'vendor'} so you can pick them as Project PIC or Support contacts.
+                    </p>
                   </div>
 
                   {modalContacts.length > 0 && (
@@ -767,7 +1130,7 @@ export const ProjectConfigView: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-6 overflow-y-auto space-y-5">
+            <div className="p-6 overflow-y-auto space-y-4">
               {editable && (
                 <form
                   onSubmit={handleSaveStaffContact}
@@ -861,21 +1224,63 @@ export const ProjectConfigView: React.FC = () => {
                 </form>
               )}
 
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search className="h-3.5 w-3.5 text-neutral-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={contactSearch}
+                    onChange={(e) => setContactSearch(e.target.value)}
+                    placeholder="Filter staff contacts..."
+                    className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black pl-8 pr-3 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+                <ColumnFilterToggleButton
+                  open={showContactColFilters}
+                  activeCount={Object.values(contactColFilters).filter((v) => v.trim() !== '').length}
+                  onToggle={() => setShowContactColFilters((v) => !v)}
+                  onClear={() => setContactColFilters({ name: '', role: '', phone: '', telegram: '', email: '', notes: '' })}
+                />
+              </div>
+
               <div className="rounded-lg border border-neutral-200 dark:border-zinc-800 overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-                      <th className="py-2.5 px-3">Name</th>
-                      <th className="py-2.5 px-3">Role</th>
-                      <th className="py-2.5 px-3">Phone</th>
-                      <th className="py-2.5 px-3">Telegram</th>
-                      <th className="py-2.5 px-3">Email</th>
-                      <th className="py-2.5 px-3">Notes</th>
-                      {editable && <th className="py-2.5 px-3 text-right">Actions</th>}
+                    <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
+                      <SortableTh label="Name" sortKey="name" sort={contactSort} onSort={requestContactSort} className="py-2.5 px-3" />
+                      <SortableTh label="Role" sortKey="role" sort={contactSort} onSort={requestContactSort} className="py-2.5 px-3" />
+                      <SortableTh label="Phone" sortKey="phone" sort={contactSort} onSort={requestContactSort} className="py-2.5 px-3" />
+                      <SortableTh label="Telegram" sortKey="telegram" sort={contactSort} onSort={requestContactSort} className="py-2.5 px-3" />
+                      <SortableTh label="Email" sortKey="email" sort={contactSort} onSort={requestContactSort} className="py-2.5 px-3" />
+                      <SortableTh label="Notes" sortKey="notes" sort={contactSort} onSort={requestContactSort} className="py-2.5 px-3" />
+                      {editable && <th className="py-2.5 px-3 text-right text-neutral-500 dark:text-neutral-400 font-medium">Actions</th>}
                     </tr>
+                    {showContactColFilters && (
+                      <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40">
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={contactColFilters.name} onChange={(v) => setContactColFilters((p) => ({ ...p, name: v }))} placeholder="Name..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={contactColFilters.role} onChange={(v) => setContactColFilters((p) => ({ ...p, role: v }))} placeholder="Role..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={contactColFilters.phone} onChange={(v) => setContactColFilters((p) => ({ ...p, phone: v }))} placeholder="Phone..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={contactColFilters.telegram} onChange={(v) => setContactColFilters((p) => ({ ...p, telegram: v }))} placeholder="TG..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={contactColFilters.email} onChange={(v) => setContactColFilters((p) => ({ ...p, email: v }))} placeholder="Email..." />
+                        </th>
+                        <th className="py-1.5 px-2">
+                          <ColumnFilterInput value={contactColFilters.notes} onChange={(v) => setContactColFilters((p) => ({ ...p, notes: v }))} placeholder="Notes..." />
+                        </th>
+                        {editable && <th className="py-1.5 px-2" />}
+                      </tr>
+                    )}
                   </thead>
                   <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800 text-xs">
-                    {(activeStaffEntity.contacts ?? []).map((c) => (
+                    {filteredModalContacts.map((c) => (
                       <tr key={c.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
                         <td className="py-2.5 px-3 font-medium text-neutral-900 dark:text-neutral-100 whitespace-nowrap">
                           {c.name}
@@ -923,7 +1328,7 @@ export const ProjectConfigView: React.FC = () => {
                         )}
                       </tr>
                     ))}
-                    {(activeStaffEntity.contacts ?? []).length === 0 && (
+                    {filteredModalContacts.length === 0 && (
                       <tr>
                         <td
                           colSpan={editable ? 7 : 6}

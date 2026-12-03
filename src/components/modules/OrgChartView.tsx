@@ -23,6 +23,7 @@ import {
 import { useAppStore } from '../../store/useAppStore';
 import { Position, User, VacantRole } from '../../types';
 import { compareUsersByRankAndJoinDate, sortUsersByRankAndJoinDate } from '../../utils/orgSort';
+import { fitPortraitUrlToSquare } from '../../utils/imageUpload';
 import { UserAvatar } from '../common/UserAvatar';
 
 const PHOTO_SIZE = 64;
@@ -664,29 +665,45 @@ interface PortraitFrameProps {
 
 const PortraitFrame: React.FC<PortraitFrameProps> = ({ name, avatarUrl, forcedLight }) => {
   const [imgError, setImgError] = useState(false);
+  const [fittedSrc, setFittedSrc] = useState<string | undefined>(avatarUrl);
 
   useEffect(() => {
     setImgError(false);
+    setFittedSrc(avatarUrl);
+    if (!avatarUrl) return;
+    let cancelled = false;
+    fitPortraitUrlToSquare(avatarUrl, 192).then((nextUrl) => {
+      if (!cancelled) {
+        setFittedSrc(nextUrl);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [avatarUrl]);
 
-  const borderCls = forcedLight
-    ? 'border-blue-600 bg-white'
-    : 'border-blue-600 dark:border-blue-500 bg-white dark:bg-zinc-900';
+  const ringBorderCls = forcedLight
+    ? 'border-blue-600'
+    : 'border-blue-600 dark:border-blue-500';
 
   if (avatarUrl && !imgError) {
     return (
       <div
         style={{ width: PHOTO_SIZE, height: PHOTO_SIZE }}
-        className={`mx-auto rounded-xl border-2 overflow-hidden shadow-xs shrink-0 ${borderCls}`}
+        className="relative mx-auto rounded-xl overflow-hidden shadow-xs shrink-0 bg-slate-200 dark:bg-zinc-800"
       >
         <img
-          key={avatarUrl}
-          src={avatarUrl}
+          key={fittedSrc || avatarUrl}
+          src={fittedSrc || avatarUrl}
           alt={name}
           referrerPolicy="no-referrer"
           onError={() => setImgError(true)}
-          className="w-full h-full object-cover object-top select-none"
+          className="absolute inset-0 block w-full h-full object-cover object-top scale-[1.03] select-none"
           draggable={false}
+        />
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 rounded-xl border-2 ${ringBorderCls}`}
         />
       </div>
     );

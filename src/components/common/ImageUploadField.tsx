@@ -9,6 +9,7 @@ interface ImageUploadFieldProps {
   disabled?: boolean;
   emptyHint?: string;
   previewAspect?: 'square' | 'landscape';
+  previewFit?: 'cover' | 'contain';
   optimizeOptions?: OptimizeImageOptions;
   onError?: (msg: string) => void;
 }
@@ -20,6 +21,7 @@ export const ImageUploadField: React.FC<ImageUploadFieldProps> = ({
   disabled = false,
   emptyHint = 'No image uploaded',
   previewAspect = 'square',
+  previewFit,
   optimizeOptions,
   onError,
 }) => {
@@ -42,6 +44,8 @@ export const ImageUploadField: React.FC<ImageUploadFieldProps> = ({
     }
   };
 
+  const fitMode = previewFit ?? (previewAspect === 'landscape' ? 'cover' : 'contain');
+
   return (
     <div className="space-y-1.5">
       {label && (
@@ -61,7 +65,7 @@ export const ImageUploadField: React.FC<ImageUploadFieldProps> = ({
               alt={label || 'Uploaded image preview'}
               referrerPolicy="no-referrer"
               className={`w-full h-full ${
-                previewAspect === 'landscape' ? 'object-cover' : 'object-contain p-0.5'
+                fitMode === 'cover' ? 'object-cover object-top' : 'object-contain p-0.5'
               }`}
             />
           ) : (

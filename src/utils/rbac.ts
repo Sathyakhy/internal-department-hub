@@ -6,6 +6,8 @@ export const ALL_MODULES: { id: ModuleId; label: string; group: 'Core' | 'Worksp
   { id: 'portfolio', label: 'My Portfolio', group: 'Workspace' },
   { id: 'projects', label: 'Projects', group: 'Workspace' },
   { id: 'tasks', label: 'My Tasks', group: 'Workspace' },
+  { id: 'assets', label: 'Asset Inventory', group: 'Workspace' },
+  { id: 'amc', label: 'AMC List', group: 'Workspace' },
   { id: 'learning', label: 'Learning (LMS)', group: 'Workspace' },
   { id: 'announcements', label: 'Announcements', group: 'Workspace' },
   { id: 'staff', label: 'Staff Directory', group: 'People' },

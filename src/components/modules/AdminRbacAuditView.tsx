@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Plus, Search, Shield, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, Plus, Search, Shield, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { ModuleId, PermissionLevel } from '../../types';
-import { ALL_MODULES, createPermissions } from '../../utils/rbac';
+import { ALL_MODULES, createPermissions, downloadCsv } from '../../utils/rbac';
 import { UserAvatar } from '../common/UserAvatar';
+
 
 type AdminTab = 'rbac' | 'audit';
 
@@ -21,13 +22,14 @@ export const AdminRbacAuditView: React.FC = () => {
   const [auditQuery, setAuditQuery] = useState('');
   const [actionFilter, setActionFilter] = useState<'ALL' | 'CREATE' | 'UPDATE' | 'DELETE'>('ALL');
   const [moduleFilter, setModuleFilter] = useState<ModuleId | 'all'>('all');
+  const [sortOption, setSortOption] = useState<'timestamp_desc' | 'timestamp_asc' | 'actor_asc' | 'action_asc' | 'module_asc'>('timestamp_desc');
   const [expandedLogIds, setExpandedLogIds] = useState<Set<string>>(new Set());
 
   const selectedRole = state.roles.find((r) => r.id === selectedRoleId) ?? state.roles[0];
 
   const filteredLogs = useMemo(() => {
     const q = auditQuery.trim().toLowerCase();
-    return state.auditLogs
+    const matched = state.auditLogs
       .filter((l) => (actionFilter === 'ALL' ? true : l.action === actionFilter))
       .filter((l) => (moduleFilter === 'all' ? true : l.module === moduleFilter))
       .filter((l) => {
@@ -39,7 +41,25 @@ export const AdminRbacAuditView: React.FC = () => {
           l.table.toLowerCase().includes(q)
         );
       });
-  }, [state.auditLogs, actionFilter, moduleFilter, auditQuery]);
+
+    return [...matched].sort((a, b) => {
+      switch (sortOption) {
+        case 'timestamp_desc':
+          return b.timestamp.localeCompare(a.timestamp);
+        case 'timestamp_asc':
+          return a.timestamp.localeCompare(b.timestamp);
+        case 'actor_asc':
+          return a.actorName.localeCompare(b.actorName);
+        case 'action_asc':
+          return a.action.localeCompare(b.action);
+        case 'module_asc':
+          return a.module.localeCompare(b.module);
+        default:
+          return b.timestamp.localeCompare(a.timestamp);
+      }
+    });
+  }, [state.auditLogs, actionFilter, moduleFilter, auditQuery, sortOption]);
+
 
   const toggleExpandLog = (id: string) => {
     setExpandedLogIds((prev) => {
@@ -290,7 +310,41 @@ export const AdminRbacAuditView: React.FC = () => {
                 </option>
               ))}
             </select>
+
+            <select
+              value={sortOption}
+              onChange={(e) => setSortOption(e.target.value as typeof sortOption)}
+              className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+            >
+              <option value="timestamp_desc">Sort: Newest First</option>
+              <option value="timestamp_asc">Sort: Oldest First</option>
+              <option value="actor_asc">Sort: Actor (A-Z)</option>
+              <option value="action_asc">Sort: Action (A-Z)</option>
+              <option value="module_asc">Sort: Module (A-Z)</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => {
+                const headers = ['Timestamp', 'Action', 'Actor', 'Module', 'Table', 'Record ID', 'Summary'];
+                const rows = filteredLogs.map((l) => [
+                  l.timestamp,
+                  l.action,
+                  l.actorName,
+                  l.module,
+                  l.table,
+                  l.recordId,
+                  l.summary,
+                ]);
+                downloadCsv('audit-logs.csv', headers, rows);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-zinc-900"
+            >
+              <Download className="h-4 w-4" />
+              <span>Export CSV ({filteredLogs.length})</span>
+            </button>
           </div>
+
 
           <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] divide-y divide-neutral-100 dark:divide-zinc-800">
             {filteredLogs.map((log) => {

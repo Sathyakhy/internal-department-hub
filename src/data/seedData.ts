@@ -1,8 +1,22 @@
-import { AppState } from '../types';
+import { AppState, ProjectRoleItem } from '../types';
 import { createPermissions } from '../utils/rbac';
 
 export const LEGACY_DEFAULT_CERT_BG = '/src/assets/images/default_certificate_bg_1795751525641.jpg';
 export const DEFAULT_CERT_BG = '/assets/aistudio/e58773ea-ed64-4b1f-b37d-5e8b3ab628fa-1781836834703-Untitled-1_8bf1ade6.jpg';
+
+export const DEFAULT_PROJECT_ROLES: ProjectRoleItem[] = [
+  { id: 'prole-sponsor', name: 'Sponsor', priorityLevel: 100, description: 'Executive sponsor and final sign-off authority.' },
+  { id: 'prole-pm', name: 'Project Manager', priorityLevel: 95, description: 'Overall delivery ownership, schedule, and stakeholder coordination.' },
+  { id: 'prole-am', name: 'Account Manager', priorityLevel: 85, description: 'Commercial relationship, scope alignment, and customer executive point of contact.' },
+  { id: 'prole-sa', name: 'Solution Architect', priorityLevel: 80, description: 'System architecture, technical design, and integration governance.' },
+  { id: 'prole-lead', name: 'Lead Engineer', priorityLevel: 75, description: 'Technical delivery lead overseeing build quality and deployment.' },
+  { id: 'prole-presales', name: 'Presales Consultant', priorityLevel: 70, description: 'Discovery, PoC/demo delivery, and technical proposal preparation.' },
+  { id: 'prole-impl', name: 'Implementation Engineer', priorityLevel: 65, description: 'Installation, configuration, UAT, and production go-live execution.' },
+  { id: 'prole-sup-lead', name: 'Support Lead', priorityLevel: 60, description: 'Escalation lead for post-go-live SLA and maintenance operations.' },
+  { id: 'prole-sup-eng', name: 'Support Engineer', priorityLevel: 55, description: 'Day-to-day incident response, diagnostics, and customer support.' },
+  { id: 'prole-coord', name: 'Project Coordinator', priorityLevel: 45, description: 'Meeting minutes, logistics, documentation, and action tracking.' },
+  { id: 'prole-advisor', name: 'Technical Advisor', priorityLevel: 35, description: 'Subject-matter advisory and peer technical review.' },
+];
 
 export const SEED_STATE: AppState = {
   branding: {
@@ -34,6 +48,8 @@ export const SEED_STATE: AppState = {
         projects: 'edit',
         tasks: 'edit',
         portfolio: 'edit',
+        assets: 'edit',
+        amc: 'edit',
         learning: 'view',
         staff: 'view',
         positions: 'view',
@@ -56,6 +72,8 @@ export const SEED_STATE: AppState = {
         projects: 'view',
         tasks: 'view',
         portfolio: 'edit',
+        assets: 'view',
+        amc: 'view',
         learning: 'edit',
         staff: 'view',
         positions: 'view',
@@ -78,6 +96,8 @@ export const SEED_STATE: AppState = {
         projects: 'view',
         tasks: 'edit',
         portfolio: 'edit',
+        assets: 'view',
+        amc: 'view',
         learning: 'view',
         staff: 'view',
         positions: 'view',
@@ -100,6 +120,8 @@ export const SEED_STATE: AppState = {
         projects: 'view',
         tasks: 'edit',
         portfolio: 'edit',
+        assets: 'view',
+        amc: 'view',
         learning: 'view',
         staff: 'view',
         positions: 'none',
@@ -239,6 +261,9 @@ export const SEED_STATE: AppState = {
       description: 'Unified internal department operating system.',
     },
   ],
+  projectRoles: DEFAULT_PROJECT_ROLES,
+  assets: [],
+  amcContracts: [],
   projects: [
     {
       id: 'proj-1', projectType: 'Implement', pms: [], name: 'Core Department OS Modernization', status: 'Active', dueDate: '2026-12-31',

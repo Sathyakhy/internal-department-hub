@@ -8,7 +8,9 @@ import { LoginScreen } from './components/layout/LoginScreen';
 import { Sidebar } from './components/layout/Sidebar';
 import { TopHeader } from './components/layout/TopHeader';
 import { AdminRbacAuditView } from './components/modules/AdminRbacAuditView';
+import { AmcListView } from './components/modules/AmcListView';
 import { AnnouncementsView } from './components/modules/AnnouncementsView';
+import { AssetInventoryView } from './components/modules/AssetInventoryView';
 import { DashboardView } from './components/modules/DashboardView';
 import { LearningView } from './components/modules/LearningView';
 import { MyPortfolioView } from './components/modules/MyPortfolioView';
@@ -93,6 +95,10 @@ const WorkspaceShell: React.FC = () => {
         return <MyTasksView onOpenTaskDrawer={(tid) => setDrawerTaskId(tid)} />;
       case 'portfolio':
         return <MyPortfolioView onOpenTaskDrawer={(tid) => setDrawerTaskId(tid)} />;
+      case 'assets':
+        return <AssetInventoryView />;
+      case 'amc':
+        return <AmcListView />;
       case 'learning':
         return <LearningView />;
       case 'announcements':
@@ -117,7 +123,7 @@ const WorkspaceShell: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen flex bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100">
+    <div className="h-screen flex overflow-hidden bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100 select-none-headers">
       <Sidebar
         activeModule={activeModule}
         onSelectModule={setActiveModule}
@@ -127,7 +133,7 @@ const WorkspaceShell: React.FC = () => {
         onCloseMobile={() => setMobileNavOpen(false)}
       />
 
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden">
         <TopHeader
           activeModule={activeModule}
           onOpenMobileNav={() => setMobileNavOpen(true)}

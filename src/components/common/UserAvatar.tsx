@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { fitPortraitUrlToSquare } from '../../utils/imageUpload';
 
 interface UserAvatarProps {
   name: string;
@@ -40,17 +41,39 @@ function getColorClass(name: string): string {
 
 export const UserAvatar: React.FC<UserAvatarProps> = ({ name, avatarUrl, size = 'md', className = '' }) => {
   const [imgError, setImgError] = useState(false);
+  const [fittedSrc, setFittedSrc] = useState<string | undefined>(avatarUrl);
   const sizeCls = SIZE_CLASSES[size];
+
+  useEffect(() => {
+    setImgError(false);
+    setFittedSrc(avatarUrl);
+    if (!avatarUrl) return;
+    let cancelled = false;
+    fitPortraitUrlToSquare(avatarUrl, 192).then((nextUrl) => {
+      if (!cancelled) setFittedSrc(nextUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [avatarUrl]);
 
   if (avatarUrl && !imgError) {
     return (
-      <img
-        src={avatarUrl}
-        alt={name}
-        referrerPolicy="no-referrer"
-        onError={() => setImgError(true)}
-        className={`${sizeCls} shrink-0 rounded-full object-cover border border-neutral-200 dark:border-zinc-800 ${className}`}
-      />
+      <span
+        className={`relative ${sizeCls} shrink-0 rounded-full overflow-hidden bg-slate-200 dark:bg-zinc-800 inline-block ${className}`}
+      >
+        <img
+          src={fittedSrc || avatarUrl}
+          alt={name}
+          referrerPolicy="no-referrer"
+          onError={() => setImgError(true)}
+          className="w-full h-full object-cover object-top scale-[1.03] block select-none"
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-inset ring-black/10 dark:ring-white/15"
+        />
+      </span>
     );
   }
 

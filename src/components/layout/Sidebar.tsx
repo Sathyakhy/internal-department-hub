@@ -6,8 +6,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Compass,
+  FileCheck2,
   FolderGit2,
   FolderKanban,
+  HardDrive,
   LayoutDashboard,
   Megaphone,
   Network,
@@ -28,6 +30,8 @@ const MODULE_ICONS: Record<ModuleId, React.ElementType> = {
   projects: FolderKanban,
   tasks: CheckSquare,
   portfolio: FolderGit2,
+  assets: HardDrive,
+  amc: FileCheck2,
   learning: Award,
   announcements: Megaphone,
   staff: Users,
@@ -169,7 +173,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <>
       <aside
-        className={`hidden lg:flex flex-col border-r border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shrink-0 transition-[width] duration-150 ${
+        className={`hidden lg:flex flex-col border-r border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shrink-0 h-screen sticky top-0 z-30 transition-[width] duration-150 ${
           collapsed ? 'w-[68px]' : 'w-[252px]'
         }`}
       >

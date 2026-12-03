@@ -81,7 +81,14 @@ export const ProfileView: React.FC = () => {
                 disabled={!editable}
                 emptyHint="Using colored initials avatar"
                 previewAspect="square"
-                optimizeOptions={{ maxWidth: 400, maxHeight: 400, quality: 0.85 }}
+                previewFit="cover"
+                optimizeOptions={{
+                  maxWidth: 400,
+                  maxHeight: 400,
+                  quality: 0.88,
+                  squareCoverCrop: true,
+                  trimBorder: true,
+                }}
                 onError={(msg) => notify(msg, 'error')}
               />
             </div>

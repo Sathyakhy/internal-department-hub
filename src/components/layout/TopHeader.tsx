@@ -22,8 +22,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   const perm = getPerm(activeModule);
 
   return (
-    <header className="h-14 border-b border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] px-4 sm:px-6 flex items-center justify-between gap-6 shrink-0">
-      {/* Left: Mobile toggle + Breadcrumb */}
+    <header className="h-14 border-b border-neutral-200 dark:border-zinc-800 bg-white/95 dark:bg-[#0A0A0C]/95 backdrop-blur px-4 sm:px-6 flex items-center justify-between gap-6 shrink-0 sticky top-0 z-30">
+      {/* Left: Mobile toggle + Breadcrumb + Locked Navbar status */}
       <div className="flex items-center gap-3 min-w-0">
         <button
           type="button"
@@ -45,6 +45,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <span className="text-neutral-300 dark:text-zinc-700 hidden md:inline">·</span>
           <span className="text-xs text-neutral-500 dark:text-neutral-400 hidden md:inline whitespace-nowrap">
             {perm === 'edit' ? 'Edit Access' : perm === 'view' ? 'View Only' : 'Restricted'}
+          </span>
+          <span className="hidden xl:inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 rounded px-1.5 py-0.5">
+            Locked Nav
           </span>
         </div>
       </div>

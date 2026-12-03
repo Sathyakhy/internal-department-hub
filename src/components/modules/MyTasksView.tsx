@@ -1,8 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Search } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import { TaskStatus } from '../../types';
+import { TaskPriority, TaskStatus } from '../../types';
 import { getTaskCompletionDate, isTaskOverdue } from '../../utils/rbac';
+import { matchesText, sortRows, useTableSort } from '../../utils/tableSort';
+import {
+  ColumnFilterInput,
+  ColumnFilterToggleButton,
+  SortableTh,
+} from '../common/SortableTableHeader';
 import { PriorityBadge, TaskStatusBadge } from '../common/StatusBadge';
 
 interface MyTasksViewProps {
@@ -13,30 +19,147 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({ onOpenTaskDrawer }) =>
   const { state, currentUser, canEdit, updateTask } = useAppStore();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<TaskStatus | 'all'>('all');
+  const [priorityFilter, setPriorityFilter] = useState<TaskPriority | 'all'>('all');
+  const [projectFilter, setProjectFilter] = useState<string>('all');
   const [overdueOnly, setOverdueOnly] = useState(false);
 
   const editable = canEdit('tasks') || canEdit('projects');
 
+  const { sort, requestSort } = useTableSort<
+    'title' | 'project' | 'priority' | 'dueDate' | 'status'
+  >('dueDate', 'asc');
+
+  const [showColFilters, setShowColFilters] = useState(false);
+  const [colFilters, setColFilters] = useState({
+    title: '',
+    project: '',
+    priority: '',
+    dueDate: '',
+    status: '',
+  });
+
+  const activeColFilterCount = useMemo(() => {
+    return Object.values(colFilters).filter((v) => v.trim().length > 0).length;
+  }, [colFilters]);
+
+  // Projects assigned to current user
+  const userProjects = useMemo(() => {
+    const userTaskProjectIds = new Set(
+      state.tasks.filter((t) => t.assigneeId === currentUser.id).map((t) => t.projectId)
+    );
+    return state.projects.filter(
+      (p) =>
+        userTaskProjectIds.has(p.id) ||
+        p.ownerId === currentUser.id ||
+        p.pms.some((pm) => pm.category === 'Internal (eCam)' && pm.userId === currentUser.id)
+    );
+  }, [state.tasks, state.projects, currentUser.id]);
+
   const tasks = useMemo(() => {
-    return state.tasks
+    const raw = state.tasks
       .filter((t) => t.assigneeId === currentUser.id && !t.archived)
       .filter((t) => (statusFilter === 'all' ? true : t.status === statusFilter))
+      .filter((t) => (priorityFilter === 'all' ? true : t.priority === priorityFilter))
+      .filter((t) => (projectFilter === 'all' ? true : t.projectId === projectFilter))
       .filter((t) => (overdueOnly ? isTaskOverdue(t) : true))
-      .filter((t) => t.title.toLowerCase().includes(query.trim().toLowerCase()))
-      .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-  }, [state.tasks, currentUser.id, statusFilter, overdueOnly, query]);
+      .filter((t) => {
+        const q = query.trim().toLowerCase();
+        if (!q) return true;
+        const proj = state.projects.find((p) => p.id === t.projectId);
+        return (
+          t.title.toLowerCase().includes(q) ||
+          t.description.toLowerCase().includes(q) ||
+          (proj?.name.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .filter((t) => {
+        const proj = state.projects.find((p) => p.id === t.projectId);
+        if (!matchesText(t.title, colFilters.title)) return false;
+        if (!matchesText(proj?.name, colFilters.project)) return false;
+        if (!matchesText(t.priority, colFilters.priority)) return false;
+        if (!matchesText(t.dueDate, colFilters.dueDate)) return false;
+        if (!matchesText(t.status, colFilters.status)) return false;
+        return true;
+      });
+
+    return sortRows(raw, sort, {
+      title: (t) => t.title,
+      project: (t) => {
+        const proj = state.projects.find((p) => p.id === t.projectId);
+        return proj?.name ?? '';
+      },
+      priority: (t) => t.priority,
+      dueDate: (t) => t.dueDate,
+      status: (t) => t.status,
+    });
+  }, [
+    state.tasks,
+    state.projects,
+    currentUser.id,
+    statusFilter,
+    priorityFilter,
+    projectFilter,
+    overdueOnly,
+    query,
+    colFilters,
+    sort,
+  ]);
 
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 min-w-[220px] max-w-sm">
-          <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search your tasks..."
-            className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100"
+        <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
+          <div className="relative flex-1 min-w-[180px] max-w-xs">
+            <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search your tasks..."
+              className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black text-neutral-900 dark:text-neutral-100"
+            />
+          </div>
+
+          {userProjects.length > 0 && (
+            <select
+              value={projectFilter}
+              onChange={(e) => setProjectFilter(e.target.value)}
+              className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100 max-w-[200px]"
+            >
+              <option value="all">All Projects ({userProjects.length})</option>
+              {userProjects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <select
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value as TaskPriority | 'all')}
+            className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+          >
+            <option value="all">All Priorities</option>
+            <option value="Critical">Critical</option>
+            <option value="High">High</option>
+            <option value="Medium">Medium</option>
+            <option value="Low">Low</option>
+          </select>
+
+          <ColumnFilterToggleButton
+            open={showColFilters}
+            activeCount={activeColFilterCount}
+            onToggle={() => setShowColFilters((v) => !v)}
+            onClear={() =>
+              setColFilters({
+                title: '',
+                project: '',
+                priority: '',
+                dueDate: '',
+                status: '',
+              })
+            }
           />
         </div>
 
@@ -76,12 +199,51 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({ onOpenTaskDrawer }) =>
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-500 dark:text-neutral-400">
-              <th className="py-3 px-4">Task</th>
-              <th className="py-3 px-4">Project</th>
-              <th className="py-3 px-4">Priority</th>
-              <th className="py-3 px-4">Due Date</th>
-              <th className="py-3 px-4">Status</th>
+              <SortableTh label="Task" sortKey="title" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh label="Project" sortKey="project" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh label="Priority" sortKey="priority" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh label="Due Date" sortKey="dueDate" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh label="Status" sortKey="status" sort={sort} onSort={requestSort} className="py-3 px-4" />
             </tr>
+            {showColFilters && (
+              <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/70 dark:bg-zinc-900/40">
+                <th className="py-1.5 px-3">
+                  <ColumnFilterInput
+                    value={colFilters.title}
+                    onChange={(v) => setColFilters((p) => ({ ...p, title: v }))}
+                    placeholder="Filter task..."
+                  />
+                </th>
+                <th className="py-1.5 px-3">
+                  <ColumnFilterInput
+                    value={colFilters.project}
+                    onChange={(v) => setColFilters((p) => ({ ...p, project: v }))}
+                    placeholder="Filter project..."
+                  />
+                </th>
+                <th className="py-1.5 px-3">
+                  <ColumnFilterInput
+                    value={colFilters.priority}
+                    onChange={(v) => setColFilters((p) => ({ ...p, priority: v }))}
+                    placeholder="Filter priority..."
+                  />
+                </th>
+                <th className="py-1.5 px-3">
+                  <ColumnFilterInput
+                    value={colFilters.dueDate}
+                    onChange={(v) => setColFilters((p) => ({ ...p, dueDate: v }))}
+                    placeholder="Filter due date..."
+                  />
+                </th>
+                <th className="py-1.5 px-3">
+                  <ColumnFilterInput
+                    value={colFilters.status}
+                    onChange={(v) => setColFilters((p) => ({ ...p, status: v }))}
+                    placeholder="Filter status..."
+                  />
+                </th>
+              </tr>
+            )}
           </thead>
           <tbody className="divide-y divide-neutral-100 dark:divide-zinc-800/80 text-sm">
             {tasks.length > 0 ? (
@@ -108,7 +270,7 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({ onOpenTaskDrawer }) =>
                       </button>
                     </td>
                     <td className="py-3 px-4 text-xs text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
-                      {project?.name}
+                      {project?.name ?? '—'}
                     </td>
                     <td className="py-3 px-4">
                       <PriorityBadge priority={task.priority} />
@@ -161,7 +323,7 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({ onOpenTaskDrawer }) =>
             ) : (
               <tr>
                 <td colSpan={5} className="py-10 text-center text-sm text-neutral-500 dark:text-neutral-400">
-                  No tasks found. Create tasks inside a Project to see your assignments here.
+                  No tasks match your search and filter criteria.
                 </td>
               </tr>
             )}
@@ -171,3 +333,4 @@ export const MyTasksView: React.FC<MyTasksViewProps> = ({ onOpenTaskDrawer }) =>
     </div>
   );
 };
+
