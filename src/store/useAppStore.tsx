@@ -2,7 +2,13 @@ import { supabase } from '../integrations/supabase/client';
 import type { Json } from '../integrations/supabase/types';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { addDaysIso } from '../data/projectTemplates';
-import { DEFAULT_CERT_BG, DEFAULT_PROJECT_ROLES, LEGACY_DEFAULT_CERT_BG, SEED_STATE } from '../data/seedData';
+import {
+  DEFAULT_ASSET_CATEGORIES,
+  DEFAULT_CERT_BG,
+  DEFAULT_PROJECT_ROLES,
+  LEGACY_DEFAULT_CERT_BG,
+  SEED_STATE,
+} from '../data/seedData';
 import {
   AmcContract,
   AmcCoverageLevel,
@@ -11,6 +17,7 @@ import {
   AnnualAccomplishment,
   AppState,
   AssetCategory,
+  AssetCategoryItem,
   AssetItem,
   AssetStatus,
   AuditLogEntry,
@@ -157,6 +164,21 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
       ? prev.projectRoles
       : clone(DEFAULT_PROJECT_ROLES);
 
+  const nextAssetCategories =
+    incoming.assetCategories && incoming.assetCategories.length > 0
+      ? incoming.assetCategories
+      : prev.assetCategories && prev.assetCategories.length > 0
+      ? prev.assetCategories
+      : clone(DEFAULT_ASSET_CATEGORIES);
+
+  const nextAssets = (incoming.assets ?? prev.assets ?? []).map((a) => ({
+    ...a,
+    quantity:
+      typeof a.quantity === 'number' && Number.isFinite(a.quantity) && a.quantity >= 1
+        ? Math.round(a.quantity)
+        : 1,
+  }));
+
   return {
     ...baseSeed,
     ...prev,
@@ -175,7 +197,8 @@ function buildHydratedState(prev: AppState, incoming: Partial<AppState>): AppSta
     vendors: nextVendors,
     products: nextProducts,
     projectRoles: nextProjectRoles,
-    assets: incoming.assets ?? prev.assets ?? [],
+    assetCategories: nextAssetCategories,
+    assets: nextAssets,
     amcContracts: incoming.amcContracts ?? prev.amcContracts ?? [],
     projects: nextProjects,
     tasks: nextTasks,
@@ -458,6 +481,9 @@ interface AppContextValue {
   createProjectRole: (item: Omit<ProjectRoleItem, 'id'>) => void;
   updateProjectRole: (id: string, patch: Partial<ProjectRoleItem>) => void;
   deleteProjectRole: (id: string) => void;
+  createAssetCategory: (item: Omit<AssetCategoryItem, 'id'>) => AssetCategoryItem;
+  updateAssetCategory: (id: string, patch: Partial<AssetCategoryItem>) => void;
+  deleteAssetCategory: (id: string) => void;
 
   // Asset Inventory & AMC List
   createAsset: (item: Omit<AssetItem, 'id' | 'createdAt' | 'updatedAt'>) => AssetItem;
@@ -523,7 +549,10 @@ interface AppContextValue {
   // Bulk Excel Imports
   importPositions: (rows: Record<string, string>[]) => void;
   importStaff: (rows: Record<string, string>[]) => void;
-  importConfigEntities: (kind: 'customers' | 'vendors' | 'products' | 'project-roles', rows: Record<string, string>[]) => void;
+  importConfigEntities: (
+    kind: 'customers' | 'vendors' | 'products' | 'project-roles' | 'asset-categories',
+    rows: Record<string, string>[]
+  ) => void;
   importAssets: (rows: Record<string, string>[]) => void;
   importAmcContracts: (rows: Record<string, string>[]) => void;
   importProjects: (rows: Record<string, string>[]) => void;
@@ -2415,12 +2444,121 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [makeAudit, notify]
   );
 
+  // Asset Categories (Config)
+  const createAssetCategory = useCallback(
+    (item: Omit<AssetCategoryItem, 'id'>): AssetCategoryItem => {
+      const created: AssetCategoryItem = {
+        ...item,
+        name: item.name.trim(),
+        description: item.description.trim(),
+        id: uid('acat'),
+      };
+      setState((prev) => {
+        const exists = prev.assetCategories.some(
+          (c) => c.name.trim().toLowerCase() === created.name.toLowerCase()
+        );
+        if (exists || !created.name) return prev;
+        const audit = makeAudit(
+          prev,
+          'CREATE',
+          'project-config',
+          'asset_categories',
+          created.id,
+          `Created asset category "${created.name}"`,
+          null,
+          created
+        );
+        return {
+          ...prev,
+          assetCategories: [...prev.assetCategories, created],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify(`Asset category "${created.name}" added`);
+      return created;
+    },
+    [makeAudit, notify]
+  );
+
+  const updateAssetCategory = useCallback(
+    (id: string, patch: Partial<AssetCategoryItem>) => {
+      setState((prev) => {
+        const existing = prev.assetCategories.find((c) => c.id === id);
+        if (!existing) return prev;
+        const updated: AssetCategoryItem = {
+          ...existing,
+          ...patch,
+          name: (patch.name ?? existing.name).trim(),
+          description: (patch.description ?? existing.description).trim(),
+        };
+        if (!updated.name) return prev;
+        const renamed = existing.name.trim().toLowerCase() !== updated.name.toLowerCase();
+        const nextAssets = renamed
+          ? prev.assets.map((a) =>
+              a.category.trim().toLowerCase() === existing.name.trim().toLowerCase()
+                ? { ...a, category: updated.name, updatedAt: new Date().toISOString() }
+                : a
+            )
+          : prev.assets;
+        const audit = makeAudit(
+          prev,
+          'UPDATE',
+          'project-config',
+          'asset_categories',
+          id,
+          `Updated asset category "${updated.name}"`,
+          existing,
+          updated
+        );
+        return {
+          ...prev,
+          assetCategories: prev.assetCategories.map((c) => (c.id === id ? updated : c)),
+          assets: nextAssets,
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Asset category updated');
+    },
+    [makeAudit, notify]
+  );
+
+  const deleteAssetCategory = useCallback(
+    (id: string) => {
+      setState((prev) => {
+        const existing = prev.assetCategories.find((c) => c.id === id);
+        if (!existing) return prev;
+        const audit = makeAudit(
+          prev,
+          'DELETE',
+          'project-config',
+          'asset_categories',
+          id,
+          `Deleted asset category "${existing.name}"`,
+          existing,
+          null
+        );
+        return {
+          ...prev,
+          assetCategories: prev.assetCategories.filter((c) => c.id !== id),
+          auditLogs: [audit, ...prev.auditLogs],
+        };
+      });
+      notify('Asset category deleted');
+    },
+    [makeAudit, notify]
+  );
+
   // Asset Inventory
   const createAsset = useCallback(
     (item: Omit<AssetItem, 'id' | 'createdAt' | 'updatedAt'>): AssetItem => {
       const now = new Date().toISOString();
+      const qty =
+        typeof item.quantity === 'number' && Number.isFinite(item.quantity) && item.quantity >= 1
+          ? Math.round(item.quantity)
+          : 1;
       const created: AssetItem = {
         ...item,
+        quantity: qty,
         id: uid('ast'),
         createdAt: now,
         updatedAt: now,
@@ -2432,7 +2570,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           'assets',
           'assets',
           created.id,
-          `Added asset "${created.assetTag} · ${created.name}"`,
+          `Added asset "${created.assetTag} · ${created.name}" (Qty: ${qty})`,
           null,
           created
         );
@@ -2453,9 +2591,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setState((prev) => {
         const existing = prev.assets.find((a) => a.id === id);
         if (!existing) return prev;
+        const nextQty =
+          patch.quantity !== undefined
+            ? Number.isFinite(patch.quantity) && patch.quantity >= 1
+              ? Math.round(patch.quantity)
+              : 1
+            : existing.quantity ?? 1;
         const updated: AssetItem = {
           ...existing,
           ...patch,
+          quantity: nextQty,
           updatedAt: new Date().toISOString(),
         };
         const audit = makeAudit(
@@ -3881,7 +4026,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const importConfigEntities = useCallback(
-    (kind: 'customers' | 'vendors' | 'products' | 'project-roles', rows: Record<string, string>[]) => {
+    (
+      kind: 'customers' | 'vendors' | 'products' | 'project-roles' | 'asset-categories',
+      rows: Record<string, string>[]
+    ) => {
       let importedCount = 0;
       let skippedMissingVendor = 0;
 
@@ -3972,6 +4120,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return { ...prev, projectRoles: [...prev.projectRoles, ...added], auditLogs: [audit, ...prev.auditLogs] };
         }
 
+        if (kind === 'asset-categories') {
+          const existingNames = new Set(prev.assetCategories.map((c) => c.name.trim().toLowerCase()));
+          const added: AssetCategoryItem[] = [];
+          for (const row of rows) {
+            const name = getRowField(row, 'name', 'category', 'categoryname').trim();
+            if (!name || existingNames.has(name.toLowerCase())) continue;
+            existingNames.add(name.toLowerCase());
+            added.push({
+              id: uid('acat'),
+              name,
+              description: getRowField(row, 'description', 'desc').trim(),
+            });
+          }
+          importedCount = added.length;
+          if (added.length === 0) return prev;
+          const audit = makeAudit(
+            prev,
+            'CREATE',
+            'project-config',
+            'asset_categories',
+            added.map((a) => a.id).join(','),
+            `Imported ${added.length} asset category(ies) from Excel`,
+            null,
+            added
+          );
+          return {
+            ...prev,
+            assetCategories: [...prev.assetCategories, ...added],
+            auditLogs: [audit, ...prev.auditLogs],
+          };
+        }
+
         const vendorByName = new Map(prev.vendors.map((v) => [v.name.trim().toLowerCase(), v.id]));
         const added: ProductEntity[] = [];
         for (const row of rows) {
@@ -4005,7 +4185,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ...prev, products: [...prev.products, ...added], auditLogs: [audit, ...prev.auditLogs] };
       });
 
-      const singularLabel = kind === 'project-roles' ? 'project role' : kind.slice(0, -1);
+      const singularLabel =
+        kind === 'project-roles'
+          ? 'project role'
+          : kind === 'asset-categories'
+          ? 'asset category'
+          : kind.slice(0, -1);
       if (importedCount > 0) {
         notify(
           `Imported ${importedCount} ${singularLabel}(s) from Excel${
@@ -4027,14 +4212,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let importedCount = 0;
 
       setState((prev) => {
-        const VALID_CATS: AssetCategory[] = [
-          'Server / Appliance',
-          'Network / Security',
-          'Workstation / Laptop',
-          'Software License',
-          'Demo / Lab Unit',
-          'Accessory / Other',
-        ];
+        const configuredCatNames = prev.assetCategories.map((c) => c.name);
         const VALID_STATUSES: AssetStatus[] = [
           'Active',
           'In Stock',
@@ -4051,15 +4229,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const now = new Date().toISOString();
 
         const added: AssetItem[] = [];
+        const newCategories: AssetCategoryItem[] = [];
+        const knownCatLower = new Set(configuredCatNames.map((n) => n.trim().toLowerCase()));
+
         rows.forEach((row, idx) => {
           const name = getRowField(row, 'name', 'assetname', 'title').trim();
           const assetTag = getRowField(row, 'assettag', 'tag', 'code').trim() || `AST-${Date.now().toString().slice(-4)}-${idx + 1}`;
           if (!name && !getRowField(row, 'assettag', 'tag')) return;
 
-          const rawCat = getRowField(row, 'category', 'type').toLowerCase();
-          const category =
-            VALID_CATS.find((c) => c.toLowerCase() === rawCat) ??
-            (rawCat.includes('server') ? 'Server / Appliance' : rawCat.includes('net') || rawCat.includes('sec') ? 'Network / Security' : rawCat.includes('soft') || rawCat.includes('lic') ? 'Software License' : rawCat.includes('demo') || rawCat.includes('lab') ? 'Demo / Lab Unit' : rawCat.includes('work') || rawCat.includes('lap') ? 'Workstation / Laptop' : 'Accessory / Other');
+          const rawCatTrimmed = getRowField(row, 'category', 'type').trim();
+          const rawCat = rawCatTrimmed.toLowerCase();
+          let category: AssetCategory =
+            configuredCatNames.find((c) => c.trim().toLowerCase() === rawCat) ??
+            (rawCatTrimmed || configuredCatNames[0] || 'Accessory / Other');
+
+          if (rawCatTrimmed && !knownCatLower.has(rawCat)) {
+            knownCatLower.add(rawCat);
+            newCategories.push({
+              id: uid('acat'),
+              name: rawCatTrimmed,
+              description: '',
+            });
+          }
 
           const rawStatus = getRowField(row, 'status').toLowerCase();
           const status = VALID_STATUSES.find((s) => s.toLowerCase() === rawStatus) ?? 'Active';
@@ -4075,7 +4266,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const picKey = getRowField(row, 'pic', 'custodian', 'assignedto', 'owner').toLowerCase();
           const assignedUserId = (picKey && (userByEmail.get(picKey) || userByName.get(picKey))) || '';
 
-          const rawCost = Number(getRowField(row, 'cost', 'price', 'value').replace(/[^0-9.-]/g, ''));
+          const rawQty = Number(getRowField(row, 'quantity', 'qty', 'units', 'count').replace(/[^0-9.-]/g, ''));
+          const quantity = Number.isFinite(rawQty) && rawQty >= 1 ? Math.round(rawQty) : 1;
+
+          const rawCost = Number(getRowField(row, 'cost', 'unitcost', 'price', 'value').replace(/[^0-9.-]/g, ''));
           const rawPurchase = getRowField(row, 'purchasedate', 'purchase');
           const rawWarranty = getRowField(row, 'warrantyenddate', 'warrantyend', 'warranty');
 
@@ -4084,6 +4278,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             assetTag,
             name: name || assetTag,
             category,
+            quantity,
             serialNumber: getRowField(row, 'serialnumber', 'serial', 'sn'),
             model: getRowField(row, 'model'),
             vendorId,
@@ -4094,7 +4289,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             location: getRowField(row, 'location', 'site'),
             purchaseDate: /^\d{4}-\d{2}-\d{2}$/.test(rawPurchase) ? rawPurchase : '',
             warrantyEndDate: /^\d{4}-\d{2}-\d{2}$/.test(rawWarranty) ? rawWarranty : '',
-            cost: Number.isFinite(rawCost) && getRowField(row, 'cost', 'price', 'value') !== '' ? rawCost : null,
+            cost: Number.isFinite(rawCost) && getRowField(row, 'cost', 'unitcost', 'price', 'value') !== '' ? rawCost : null,
             status,
             notes: getRowField(row, 'notes', 'remark', 'description'),
             createdAt: now,
@@ -4114,7 +4309,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           null,
           added
         );
-        return { ...prev, assets: [...added, ...prev.assets], auditLogs: [audit, ...prev.auditLogs] };
+        return {
+          ...prev,
+          assetCategories:
+            newCategories.length > 0
+              ? [...prev.assetCategories, ...newCategories]
+              : prev.assetCategories,
+          assets: [...added, ...prev.assets],
+          auditLogs: [audit, ...prev.auditLogs],
+        };
       });
 
       if (importedCount > 0) {
@@ -4648,6 +4851,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     createProjectRole,
     updateProjectRole,
     deleteProjectRole,
+    createAssetCategory,
+    updateAssetCategory,
+    deleteAssetCategory,
     createAsset,
     updateAsset,
     deleteAsset,

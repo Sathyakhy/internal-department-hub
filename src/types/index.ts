@@ -139,13 +139,13 @@ export interface ProjectRoleItem {
   description: string;
 }
 
-export type AssetCategory =
-  | 'Server / Appliance'
-  | 'Network / Security'
-  | 'Workstation / Laptop'
-  | 'Software License'
-  | 'Demo / Lab Unit'
-  | 'Accessory / Other';
+export type AssetCategory = string;
+
+export interface AssetCategoryItem {
+  id: string;
+  name: string;
+  description: string;
+}
 
 export type AssetStatus =
   | 'Active'
@@ -159,6 +159,7 @@ export interface AssetItem {
   assetTag: string;
   name: string;
   category: AssetCategory;
+  quantity: number;
   serialNumber: string;
   model: string;
   vendorId: string;
@@ -505,6 +506,7 @@ export interface AppState {
   vendors: VendorEntity[];
   products: ProductEntity[];
   projectRoles: ProjectRoleItem[];
+  assetCategories: AssetCategoryItem[];
   assets: AssetItem[];
   amcContracts: AmcContract[];
   projects: Project[];

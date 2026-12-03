@@ -936,6 +936,11 @@ export const AmcListView: React.FC = () => {
                           />
                           <span className="font-mono-tabular text-[11px] font-semibold">{asset.assetTag}</span>
                           <span className="truncate">{asset.name}</span>
+                          {(asset.quantity ?? 1) > 1 && (
+                            <span className="font-mono-tabular text-[10px] text-neutral-500 dark:text-neutral-400 shrink-0">
+                              ×{asset.quantity}
+                            </span>
+                          )}
                         </label>
                       );
                     })}

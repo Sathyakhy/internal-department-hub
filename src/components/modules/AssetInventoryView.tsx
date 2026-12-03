@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Check,
   Copy,
   Download,
   Edit2,
@@ -7,6 +8,7 @@ import {
   Plus,
   Search,
   ShieldAlert,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -21,15 +23,6 @@ import {
   ColumnFilterToggleButton,
   SortableTh,
 } from '../common/SortableTableHeader';
-
-const ASSET_CATEGORIES: AssetCategory[] = [
-  'Server / Appliance',
-  'Network / Security',
-  'Workstation / Laptop',
-  'Software License',
-  'Demo / Lab Unit',
-  'Accessory / Other',
-];
 
 const ASSET_STATUSES: AssetStatus[] = [
   'Active',
@@ -51,6 +44,7 @@ type AssetSortKey =
   | 'assetTag'
   | 'name'
   | 'category'
+  | 'quantity'
   | 'modelSerial'
   | 'vendorProduct'
   | 'customerLocation'
@@ -63,6 +57,7 @@ interface AssetColFilters {
   assetTag: string;
   name: string;
   category: string;
+  quantity: string;
   modelSerial: string;
   vendorProduct: string;
   customerLocation: string;
@@ -75,6 +70,7 @@ const EMPTY_COL_FILTERS: AssetColFilters = {
   assetTag: '',
   name: '',
   category: '',
+  quantity: '',
   modelSerial: '',
   vendorProduct: '',
   customerLocation: '',
@@ -91,9 +87,13 @@ export const AssetInventoryView: React.FC = () => {
     updateAsset,
     deleteAsset,
     importAssets,
+    createAssetCategory,
+    updateAssetCategory,
+    deleteAssetCategory,
     notify,
   } = useAppStore();
   const editable = canEdit('assets');
+  const canManageCategories = editable || canEdit('project-config');
 
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
@@ -109,7 +109,8 @@ export const AssetInventoryView: React.FC = () => {
   const [form, setForm] = useState({
     assetTag: '',
     name: '',
-    category: 'Server / Appliance' as AssetCategory,
+    category: (state.assetCategories[0]?.name ?? 'Server / Appliance') as AssetCategory,
+    quantity: '1',
     serialNumber: '',
     model: '',
     vendorId: '',
@@ -124,6 +125,49 @@ export const AssetInventoryView: React.FC = () => {
     status: 'Active' as AssetStatus,
     notes: '',
   });
+
+  const [categoryModalOpen, setCategoryModalOpen] = useState(false);
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatDesc, setNewCatDesc] = useState('');
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editingCatName, setEditingCatName] = useState('');
+  const [editingCatDesc, setEditingCatDesc] = useState('');
+
+  const categoryOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const cat of state.assetCategories) {
+      const name = cat.name.trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(name);
+      }
+    }
+    for (const asset of state.assets) {
+      const name = (asset.category || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(name);
+      }
+    }
+    return list.length > 0 ? list : ['Accessory / Other'];
+  }, [state.assetCategories, state.assets]);
+
+  const categoryUsageMap = useMemo(() => {
+    const map = new Map<string, { records: number; units: number }>();
+    for (const asset of state.assets) {
+      const key = (asset.category || '').trim().toLowerCase();
+      if (!key) continue;
+      const prev = map.get(key) ?? { records: 0, units: 0 };
+      const qty = Math.max(1, Math.round(Number(asset.quantity) || 1));
+      map.set(key, { records: prev.records + 1, units: prev.units + qty });
+    }
+    return map;
+  }, [state.assets]);
 
   const customerMap = useMemo(
     () => new Map(state.customers.map((c) => [c.id, c.name])),
@@ -150,16 +194,35 @@ export const AssetInventoryView: React.FC = () => {
   const in60DaysStr = new Date(Date.now() + 60 * 86400000).toISOString().slice(0, 10);
 
   const kpis = useMemo(() => {
-    const total = state.assets.length;
-    const active = state.assets.filter((a) => a.status === 'Active').length;
-    const inStock = state.assets.filter((a) => a.status === 'In Stock').length;
-    const maintenanceOrExpiring = state.assets.filter(
-      (a) =>
+    let totalUnits = 0;
+    let activeUnits = 0;
+    let inStockUnits = 0;
+    let maintenanceOrExpiringUnits = 0;
+    let totalValue = 0;
+    for (const a of state.assets) {
+      const qty = Math.max(1, Math.round(Number(a.quantity) || 1));
+      totalUnits += qty;
+      if (a.status === 'Active') activeUnits += qty;
+      if (a.status === 'In Stock') inStockUnits += qty;
+      if (
         a.status === 'Under Maintenance' ||
-        (Boolean(a.warrantyEndDate) && a.warrantyEndDate <= in60DaysStr && a.status !== 'Retired' && a.status !== 'Decommissioned')
-    ).length;
-    const totalValue = state.assets.reduce((acc, a) => acc + (a.cost ?? 0), 0);
-    return { total, active, inStock, maintenanceOrExpiring, totalValue };
+        (Boolean(a.warrantyEndDate) &&
+          a.warrantyEndDate <= in60DaysStr &&
+          a.status !== 'Retired' &&
+          a.status !== 'Decommissioned')
+      ) {
+        maintenanceOrExpiringUnits += qty;
+      }
+      totalValue += (a.cost ?? 0) * qty;
+    }
+    return {
+      totalRecords: state.assets.length,
+      totalUnits,
+      activeUnits,
+      inStockUnits,
+      maintenanceOrExpiringUnits,
+      totalValue,
+    };
   }, [state.assets, in60DaysStr]);
 
   const amcCountByAsset = useMemo(() => {
@@ -209,9 +272,11 @@ export const AssetInventoryView: React.FC = () => {
         if (!haystack.includes(q)) return false;
       }
 
+      const qty = Math.max(1, Math.round(Number(a.quantity) || 1));
       if (!matchesText(a.assetTag, colFilters.assetTag)) return false;
       if (!matchesText(a.name, colFilters.name)) return false;
       if (!matchesText(a.category, colFilters.category)) return false;
+      if (!matchesText(String(qty), colFilters.quantity)) return false;
       if (!matchesText(modelSerial, colFilters.modelSerial)) return false;
       if (!matchesText(vendorProduct, colFilters.vendorProduct)) return false;
       if (!matchesText(customerLocation, colFilters.customerLocation)) return false;
@@ -225,6 +290,7 @@ export const AssetInventoryView: React.FC = () => {
       assetTag: (a) => a.assetTag,
       name: (a) => a.name,
       category: (a) => a.category,
+      quantity: (a) => Math.max(1, Math.round(Number(a.quantity) || 1)),
       modelSerial: (a) => `${a.model} ${a.serialNumber}`.trim(),
       vendorProduct: (a) => {
         const v = a.vendorId ? vendorMap.get(a.vendorId) ?? '' : '';
@@ -237,7 +303,10 @@ export const AssetInventoryView: React.FC = () => {
       },
       pic: (a) => (a.assignedUserId ? userMap.get(a.assignedUserId)?.fullName ?? '' : ''),
       warrantyEndDate: (a) => a.warrantyEndDate,
-      cost: (a) => a.cost ?? null,
+      cost: (a) =>
+        a.cost !== null && a.cost !== undefined
+          ? a.cost * Math.max(1, Math.round(Number(a.quantity) || 1))
+          : null,
       status: (a) => a.status,
     });
   }, [
@@ -266,7 +335,8 @@ export const AssetInventoryView: React.FC = () => {
     setForm({
       assetTag: `AST-${String(state.assets.length + 1).padStart(4, '0')}`,
       name: '',
-      category: 'Server / Appliance',
+      category: categoryOptions[0] ?? 'Server / Appliance',
+      quantity: '1',
       serialNumber: '',
       model: '',
       vendorId: state.vendors[0]?.id ?? '',
@@ -290,6 +360,7 @@ export const AssetInventoryView: React.FC = () => {
       assetTag: asset.assetTag,
       name: asset.name,
       category: asset.category,
+      quantity: String(Math.max(1, Math.round(Number(asset.quantity) || 1))),
       serialNumber: asset.serialNumber,
       model: asset.model,
       vendorId: asset.vendorId,
@@ -313,6 +384,7 @@ export const AssetInventoryView: React.FC = () => {
       assetTag: `${asset.assetTag}-COPY`,
       name: asset.name,
       category: asset.category,
+      quantity: String(Math.max(1, Math.round(Number(asset.quantity) || 1))),
       serialNumber: '',
       model: asset.model,
       vendorId: asset.vendorId,
@@ -334,10 +406,12 @@ export const AssetInventoryView: React.FC = () => {
     e.preventDefault();
     if (!editable || !form.name.trim() || !form.assetTag.trim()) return;
     const parsedCost = form.cost.trim() === '' ? null : Number(form.cost);
+    const parsedQuantity = Math.max(1, Math.round(Number(form.quantity) || 1));
     const payload = {
       assetTag: form.assetTag.trim(),
       name: form.name.trim(),
-      category: form.category,
+      category: form.category.trim() || categoryOptions[0] || 'Accessory / Other',
+      quantity: parsedQuantity,
       serialNumber: form.serialNumber.trim(),
       model: form.model.trim(),
       vendorId: form.vendorId,
@@ -360,6 +434,52 @@ export const AssetInventoryView: React.FC = () => {
     setModalOpen(false);
   };
 
+  const handleAddCategory = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newCatName.trim();
+    if (!trimmed) {
+      notify('Category name is required', 'error');
+      return;
+    }
+    const exists = state.assetCategories.some(
+      (c) => c.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (exists) {
+      notify(`Category "${trimmed}" already exists`, 'error');
+      return;
+    }
+    createAssetCategory({ name: trimmed, description: newCatDesc.trim() });
+    if (modalOpen) {
+      setForm((prev) => ({ ...prev, category: trimmed }));
+    }
+    setNewCatName('');
+    setNewCatDesc('');
+  };
+
+  const handleSaveCategoryEdit = (id: string) => {
+    const trimmed = editingCatName.trim();
+    if (!trimmed) {
+      notify('Category name cannot be empty', 'error');
+      return;
+    }
+    const duplicate = state.assetCategories.some(
+      (c) => c.id !== id && c.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicate) {
+      notify(`Category "${trimmed}" already exists`, 'error');
+      return;
+    }
+    const previousName = state.assetCategories.find((c) => c.id === id)?.name;
+    updateAssetCategory(id, { name: trimmed, description: editingCatDesc.trim() });
+    if (previousName && form.category === previousName) {
+      setForm((prev) => ({ ...prev, category: trimmed }));
+    }
+    if (previousName && categoryFilter === previousName) {
+      setCategoryFilter(trimmed);
+    }
+    setEditingCatId(null);
+  };
+
   const handleExportCsv = () => {
     downloadCsv(
       `asset-inventory-${todayStr}.csv`,
@@ -367,6 +487,7 @@ export const AssetInventoryView: React.FC = () => {
         'Asset Tag',
         'Name',
         'Category',
+        'Quantity',
         'Model',
         'Serial Number',
         'Vendor',
@@ -377,28 +498,35 @@ export const AssetInventoryView: React.FC = () => {
         'PIC / Custodian',
         'Purchase Date',
         'Warranty End',
-        'Cost (USD)',
+        'Unit Cost (USD)',
+        'Total Cost (USD)',
         'Status',
         'Notes',
       ],
-      filteredAndSorted.map((a) => [
-        a.assetTag,
-        a.name,
-        a.category,
-        a.model,
-        a.serialNumber,
-        a.vendorId ? vendorMap.get(a.vendorId) ?? '' : '',
-        a.productId ? productMap.get(a.productId)?.name ?? '' : '',
-        a.customerId ? customerMap.get(a.customerId) ?? '' : '',
-        a.projectId ? projectMap.get(a.projectId) ?? '' : '',
-        a.location,
-        a.assignedUserId ? userMap.get(a.assignedUserId)?.fullName ?? '' : '',
-        a.purchaseDate,
-        a.warrantyEndDate,
-        a.cost ?? '',
-        a.status,
-        a.notes,
-      ])
+      filteredAndSorted.map((a) => {
+        const qty = Math.max(1, Math.round(Number(a.quantity) || 1));
+        const totalCost = a.cost !== null && a.cost !== undefined ? a.cost * qty : '';
+        return [
+          a.assetTag,
+          a.name,
+          a.category,
+          qty,
+          a.model,
+          a.serialNumber,
+          a.vendorId ? vendorMap.get(a.vendorId) ?? '' : '',
+          a.productId ? productMap.get(a.productId)?.name ?? '' : '',
+          a.customerId ? customerMap.get(a.customerId) ?? '' : '',
+          a.projectId ? projectMap.get(a.projectId) ?? '' : '',
+          a.location,
+          a.assignedUserId ? userMap.get(a.assignedUserId)?.fullName ?? '' : '',
+          a.purchaseDate,
+          a.warrantyEndDate,
+          a.cost ?? '',
+          totalCost,
+          a.status,
+          a.notes,
+        ];
+      })
     );
   };
 
@@ -423,6 +551,16 @@ export const AssetInventoryView: React.FC = () => {
             <Download className="h-3.5 w-3.5" />
             <span>Export CSV</span>
           </button>
+          {canManageCategories && (
+            <button
+              type="button"
+              onClick={() => setCategoryModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-zinc-900 whitespace-nowrap"
+            >
+              <Tag className="h-3.5 w-3.5" />
+              <span>Categories</span>
+            </button>
+          )}
           {editable && (
             <>
               <ExcelImportActions
@@ -432,7 +570,8 @@ export const AssetInventoryView: React.FC = () => {
                   downloadExcelTemplate('asset-inventory-template.xlsx', 'Assets', [
                     { header: 'Asset Tag', example: 'AST-0001', width: 14 },
                     { header: 'Name', example: 'Futurex HSM Appliance', width: 26 },
-                    { header: 'Category', example: 'Network / Security', width: 20 },
+                    { header: 'Category', example: categoryOptions[0] || 'Network / Security', width: 20 },
+                    { header: 'Quantity', example: 2, width: 12 },
                     { header: 'Model', example: 'Vectera Plus', width: 18 },
                     { header: 'Serial Number', example: 'SN-FX-99812', width: 18 },
                     { header: 'Vendor', example: state.vendors[0]?.name || 'Cloud Infrastructure Provider', width: 24 },
@@ -466,13 +605,14 @@ export const AssetInventoryView: React.FC = () => {
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-3.5">
-          <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">Total Assets</div>
+          <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">Total Asset Units</div>
           <div className="mt-1 flex items-baseline justify-between gap-2">
             <span className="text-xl font-display font-bold font-mono-tabular text-neutral-900 dark:text-neutral-100">
-              {kpis.total}
+              {kpis.totalUnits}
             </span>
             <span className="text-[11px] font-mono-tabular text-neutral-400">
-              {kpis.totalValue > 0 ? `$${kpis.totalValue.toLocaleString()}` : 'Tracked'}
+              {kpis.totalRecords} {kpis.totalRecords === 1 ? 'record' : 'records'}
+              {kpis.totalValue > 0 ? ` · $${kpis.totalValue.toLocaleString()}` : ''}
             </span>
           </div>
         </div>
@@ -480,27 +620,27 @@ export const AssetInventoryView: React.FC = () => {
           <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">Active / Deployed</div>
           <div className="mt-1 flex items-baseline justify-between gap-2">
             <span className="text-xl font-display font-bold font-mono-tabular text-emerald-600 dark:text-emerald-400">
-              {kpis.active}
+              {kpis.activeUnits}
             </span>
-            <span className="text-[11px] text-neutral-400">In production</span>
+            <span className="text-[11px] text-neutral-400">Units in production</span>
           </div>
         </div>
         <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-3.5">
           <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">In Stock / Lab</div>
           <div className="mt-1 flex items-baseline justify-between gap-2">
             <span className="text-xl font-display font-bold font-mono-tabular text-sky-600 dark:text-sky-400">
-              {kpis.inStock}
+              {kpis.inStockUnits}
             </span>
-            <span className="text-[11px] text-neutral-400">Ready to deploy</span>
+            <span className="text-[11px] text-neutral-400">Units ready to deploy</span>
           </div>
         </div>
         <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-3.5">
           <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">Maint. / Warranty ≤60d</div>
           <div className="mt-1 flex items-baseline justify-between gap-2">
             <span className="text-xl font-display font-bold font-mono-tabular text-amber-600 dark:text-amber-400">
-              {kpis.maintenanceOrExpiring}
+              {kpis.maintenanceOrExpiringUnits}
             </span>
-            <span className="text-[11px] text-neutral-400">Needs attention</span>
+            <span className="text-[11px] text-neutral-400">Units needing attention</span>
           </div>
         </div>
       </div>
@@ -523,7 +663,7 @@ export const AssetInventoryView: React.FC = () => {
           className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-700 dark:text-neutral-200"
         >
           <option value="all">All Categories</option>
-          {ASSET_CATEGORIES.map((c) => (
+          {categoryOptions.map((c) => (
             <option key={c} value={c}>{c}</option>
           ))}
         </select>
@@ -573,6 +713,7 @@ export const AssetInventoryView: React.FC = () => {
               <SortableTh label="Asset Tag" sortKey="assetTag" sort={sort} onSort={requestSort} className="py-3 px-4" />
               <SortableTh label="Asset Name" sortKey="name" sort={sort} onSort={requestSort} className="py-3 px-4" />
               <SortableTh label="Category" sortKey="category" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh label="Qty" sortKey="quantity" sort={sort} onSort={requestSort} align="right" className="py-3 px-4" />
               <SortableTh label="Model / Serial" sortKey="modelSerial" sort={sort} onSort={requestSort} className="py-3 px-4" />
               <SortableTh label="Vendor · Product" sortKey="vendorProduct" sort={sort} onSort={requestSort} className="py-3 px-4" />
               <SortableTh label="Customer / Location" sortKey="customerLocation" sort={sort} onSort={requestSort} className="py-3 px-4" />
@@ -591,6 +732,9 @@ export const AssetInventoryView: React.FC = () => {
                 </th>
                 <th className="py-2 px-3">
                   <ColumnFilterInput value={colFilters.category} onChange={(v) => setColFilters((p) => ({ ...p, category: v }))} placeholder="Category..." />
+                </th>
+                <th className="py-2 px-3">
+                  <ColumnFilterInput value={colFilters.quantity} onChange={(v) => setColFilters((p) => ({ ...p, quantity: v }))} placeholder="Qty..." />
                 </th>
                 <th className="py-2 px-3">
                   <ColumnFilterInput value={colFilters.modelSerial} onChange={(v) => setColFilters((p) => ({ ...p, modelSerial: v }))} placeholder="Model / SN..." />
@@ -621,6 +765,7 @@ export const AssetInventoryView: React.FC = () => {
               const customerName = asset.customerId ? customerMap.get(asset.customerId) : '';
               const projectName = asset.projectId ? projectMap.get(asset.projectId) : '';
               const picUser = asset.assignedUserId ? userMap.get(asset.assignedUserId) : undefined;
+              const qty = Math.max(1, Math.round(Number(asset.quantity) || 1));
               const warrantyExpiring =
                 Boolean(asset.warrantyEndDate) &&
                 asset.warrantyEndDate >= todayStr &&
@@ -643,6 +788,9 @@ export const AssetInventoryView: React.FC = () => {
                   </td>
                   <td className="py-3 px-4 text-xs text-neutral-600 dark:text-neutral-300 whitespace-nowrap">
                     {asset.category}
+                  </td>
+                  <td className="py-3 px-4 text-right font-mono-tabular text-xs font-semibold text-neutral-800 dark:text-neutral-200 whitespace-nowrap">
+                    {qty}
                   </td>
                   <td className="py-3 px-4 text-xs text-neutral-600 dark:text-neutral-300">
                     <div className="font-medium text-neutral-800 dark:text-neutral-200">{asset.model || '—'}</div>
@@ -721,7 +869,7 @@ export const AssetInventoryView: React.FC = () => {
             })}
             {filteredAndSorted.length === 0 && (
               <tr>
-                <td colSpan={editable ? 10 : 9} className="py-12 px-4 text-center">
+                <td colSpan={editable ? 11 : 10} className="py-12 px-4 text-center">
                   <HardDrive className="h-8 w-8 mx-auto text-neutral-300 dark:text-zinc-700 mb-2" />
                   <p className="text-sm font-medium text-neutral-700 dark:text-neutral-300">
                     {state.assets.length === 0
@@ -791,13 +939,27 @@ export const AssetInventoryView: React.FC = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Category</label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400">Category</label>
+                    {canManageCategories && (
+                      <button
+                        type="button"
+                        onClick={() => setCategoryModalOpen(true)}
+                        className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                      >
+                        Configure
+                      </button>
+                    )}
+                  </div>
                   <select
                     value={form.category}
                     onChange={(e) => setForm({ ...form, category: e.target.value as AssetCategory })}
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
                   >
-                    {ASSET_CATEGORIES.map((c) => (
+                    {!categoryOptions.some((c) => c.toLowerCase() === form.category.toLowerCase()) && form.category && (
+                      <option value={form.category}>{form.category}</option>
+                    )}
+                    {categoryOptions.map((c) => (
                       <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
@@ -926,7 +1088,39 @@ export const AssetInventoryView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Quantity *</label>
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={form.quantity}
+                    onChange={(e) => setForm({ ...form, quantity: e.target.value })}
+                    className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Unit Cost (USD)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={form.cost}
+                    onChange={(e) => setForm({ ...form, cost: e.target.value })}
+                    placeholder="0.00"
+                    className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                  />
+                  {form.cost.trim() !== '' && Number.isFinite(Number(form.cost)) && Number(form.cost) > 0 && (
+                    <div className="mt-1 text-[11px] font-mono-tabular text-neutral-500 dark:text-neutral-400">
+                      Total: $
+                      {(
+                        Number(form.cost) * Math.max(1, Math.round(Number(form.quantity) || 1))
+                      ).toLocaleString()}
+                    </div>
+                  )}
+                </div>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Purchase Date</label>
                   <input
@@ -942,18 +1136,6 @@ export const AssetInventoryView: React.FC = () => {
                     type="date"
                     value={form.warrantyEndDate}
                     onChange={(e) => setForm({ ...form, warrantyEndDate: e.target.value })}
-                    className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">Cost (USD)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    value={form.cost}
-                    onChange={(e) => setForm({ ...form, cost: e.target.value })}
-                    placeholder="0.00"
                     className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
                   />
                 </div>
@@ -985,6 +1167,164 @@ export const AssetInventoryView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Configure Asset Categories Modal */}
+      {categoryModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/65" onClick={() => setCategoryModalOpen(false)} />
+          <div className="relative z-10 w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-display font-semibold text-neutral-900 dark:text-neutral-100">
+                  Configure Asset Categories
+                </h3>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                  Add, rename, or remove categories available in Asset Inventory. Renaming updates existing assets automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCategoryModalOpen(false)}
+                className="text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddCategory} className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1">
+              <input
+                type="text"
+                value={newCatName}
+                onChange={(e) => setNewCatName(e.target.value)}
+                placeholder="New category name..."
+                className="sm:col-span-5 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+              />
+              <input
+                type="text"
+                value={newCatDesc}
+                onChange={(e) => setNewCatDesc(e.target.value)}
+                placeholder="Description (optional)"
+                className="sm:col-span-5 rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-xs text-neutral-900 dark:text-neutral-100"
+              />
+              <button
+                type="submit"
+                className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add</span>
+              </button>
+            </form>
+
+            <div className="divide-y divide-neutral-100 dark:divide-zinc-800 rounded-lg border border-neutral-200 dark:border-zinc-800">
+              {state.assetCategories.map((cat) => {
+                const usage = categoryUsageMap.get(cat.name.trim().toLowerCase());
+                const isEditing = editingCatId === cat.id;
+
+                return (
+                  <div key={cat.id} className="p-3 flex items-center justify-between gap-3">
+                    {isEditing ? (
+                      <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={editingCatName}
+                          onChange={(e) => setEditingCatName(e.target.value)}
+                          className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                        />
+                        <input
+                          type="text"
+                          value={editingCatDesc}
+                          onChange={(e) => setEditingCatDesc(e.target.value)}
+                          placeholder="Description"
+                          className="rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-2.5 py-1.5 text-xs text-neutral-900 dark:text-neutral-100"
+                        />
+                      </div>
+                    ) : (
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
+                            {cat.name}
+                          </span>
+                          {usage && (
+                            <span className="text-[11px] font-mono-tabular text-neutral-400 whitespace-nowrap">
+                              {usage.records} {usage.records === 1 ? 'asset' : 'assets'} · {usage.units} units
+                            </span>
+                          )}
+                        </div>
+                        {cat.description && (
+                          <div className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                            {cat.description}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isEditing ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveCategoryEdit(cat.id)}
+                            title="Save category"
+                            className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-500/10"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingCatId(null)}
+                            title="Cancel"
+                            className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCatId(cat.id);
+                              setEditingCatName(cat.name);
+                              setEditingCatDesc(cat.description);
+                            }}
+                            title="Edit category"
+                            className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                          >
+                            <Edit2 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteAssetCategory(cat.id)}
+                            title="Delete category"
+                            className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {state.assetCategories.length === 0 && (
+                <div className="p-6 text-center text-xs text-neutral-400">
+                  No asset categories configured yet. Add one above.
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setCategoryModalOpen(false)}
+                className="px-4 py-2 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-300"
+              >
+                Done
+              </button>
+            </div>
           </div>
         </div>
       )}

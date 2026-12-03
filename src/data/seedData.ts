@@ -1,4 +1,4 @@
-import { AppState, ProjectRoleItem } from '../types';
+import { AppState, AssetCategoryItem, ProjectRoleItem } from '../types';
 import { createPermissions } from '../utils/rbac';
 
 export const LEGACY_DEFAULT_CERT_BG = '/src/assets/images/default_certificate_bg_1795751525641.jpg';
@@ -16,6 +16,15 @@ export const DEFAULT_PROJECT_ROLES: ProjectRoleItem[] = [
   { id: 'prole-sup-eng', name: 'Support Engineer', priorityLevel: 55, description: 'Day-to-day incident response, diagnostics, and customer support.' },
   { id: 'prole-coord', name: 'Project Coordinator', priorityLevel: 45, description: 'Meeting minutes, logistics, documentation, and action tracking.' },
   { id: 'prole-advisor', name: 'Technical Advisor', priorityLevel: 35, description: 'Subject-matter advisory and peer technical review.' },
+];
+
+export const DEFAULT_ASSET_CATEGORIES: AssetCategoryItem[] = [
+  { id: 'acat-server', name: 'Server / Appliance', description: 'Physical servers, HSM appliances, and rack hardware.' },
+  { id: 'acat-network', name: 'Network / Security', description: 'Firewalls, switches, routers, and security gateways.' },
+  { id: 'acat-workstation', name: 'Workstation / Laptop', description: 'Staff laptops, desktops, and engineering workstations.' },
+  { id: 'acat-software', name: 'Software License', description: 'Commercial software subscriptions, keys, and entitlements.' },
+  { id: 'acat-demo', name: 'Demo / Lab Unit', description: 'PoC hardware, testbed appliances, and lab gear.' },
+  { id: 'acat-accessory', name: 'Accessory / Other', description: 'Cables, peripherals, racks, and miscellaneous equipment.' },
 ];
 
 export const SEED_STATE: AppState = {
@@ -262,6 +271,7 @@ export const SEED_STATE: AppState = {
     },
   ],
   projectRoles: DEFAULT_PROJECT_ROLES,
+  assetCategories: DEFAULT_ASSET_CATEGORIES,
   assets: [],
   amcContracts: [],
   projects: [

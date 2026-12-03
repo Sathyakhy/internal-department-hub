@@ -6,6 +6,7 @@ import {
   Plus,
   Search,
   ShieldCheck,
+  Tag,
   Trash2,
   Truck,
   Users,
@@ -23,7 +24,7 @@ import {
   SortableTh,
 } from '../common/SortableTableHeader';
 
-type ConfigTab = 'customers' | 'vendors' | 'products' | 'project-roles';
+type ConfigTab = 'customers' | 'vendors' | 'products' | 'project-roles' | 'asset-categories';
 type MainSortKey = 'name' | 'secondary' | 'tertiary' | 'extra';
 type ContactSortKey = 'name' | 'role' | 'phone' | 'telegram' | 'email' | 'notes';
 
@@ -60,6 +61,9 @@ export const ProjectConfigView: React.FC = () => {
     createProjectRole,
     updateProjectRole,
     deleteProjectRole,
+    createAssetCategory,
+    updateAssetCategory,
+    deleteAssetCategory,
     importConfigEntities,
     notify,
   } = useAppStore();
@@ -198,6 +202,20 @@ export const ProjectConfigView: React.FC = () => {
         description: form.tertiary.trim(),
       };
       editingId ? updateProjectRole(editingId, payload) : createProjectRole(payload);
+    } else if (tab === 'asset-categories') {
+      const nameTrimmed = form.name.trim();
+      const duplicate = state.assetCategories.some(
+        (c) => c.id !== editingId && c.name.trim().toLowerCase() === nameTrimmed.toLowerCase()
+      );
+      if (duplicate) {
+        notify(`Asset category "${nameTrimmed}" already exists.`, 'warning');
+        return;
+      }
+      const payload = {
+        name: nameTrimmed,
+        description: form.tertiary.trim(),
+      };
+      editingId ? updateAssetCategory(editingId, payload) : createAssetCategory(payload);
     } else {
       if (!form.secondary) {
         notify('Please link this product to a Vendor.', 'warning');
@@ -314,7 +332,30 @@ export const ProjectConfigView: React.FC = () => {
       extraHeader: 'Description',
       Icon: ShieldCheck,
     },
+    'asset-categories': {
+      title: 'Asset Categories',
+      singular: 'Asset Category',
+      sLabel: '',
+      tLabel: 'Description (Optional)',
+      sHeader: 'Assets / Units',
+      tHeader: 'Description',
+      extraHeader: '',
+      Icon: Tag,
+    },
   }[tab];
+
+  const assetCategoryUsageMap = useMemo(() => {
+    const map = new Map<string, { items: number; units: number }>();
+    for (const a of state.assets) {
+      const key = a.category.trim().toLowerCase();
+      if (!key) continue;
+      const prev = map.get(key) ?? { items: 0, units: 0 };
+      prev.items += 1;
+      prev.units += Math.max(1, a.quantity ?? 1);
+      map.set(key, prev);
+    }
+    return map;
+  }, [state.assets]);
 
   const roleUsageCountMap = useMemo(() => {
     const counts = new Map<string, number>();
@@ -424,6 +465,27 @@ export const ProjectConfigView: React.FC = () => {
     });
   }, [state.projectRoles, roleUsageCountMap, search, colFilters, sort]);
 
+  const filteredAssetCategories = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = state.assetCategories.filter((c) => {
+      const usage = assetCategoryUsageMap.get(c.name.trim().toLowerCase()) ?? { items: 0, units: 0 };
+      const usageText = `${usage.items} ${usage.units}`;
+      if (q && ![c.name, c.description, usageText].join(' ').toLowerCase().includes(q)) {
+        return false;
+      }
+      if (!matchesText(c.name, colFilters.name)) return false;
+      if (!matchesText(usageText, colFilters.secondary)) return false;
+      if (!matchesText(c.description, colFilters.tertiary)) return false;
+      return true;
+    });
+    return sortRows(list, sort, {
+      name: (c) => c.name,
+      secondary: (c) => assetCategoryUsageMap.get(c.name.trim().toLowerCase())?.units ?? 0,
+      tertiary: (c) => c.description,
+      extra: () => '',
+    });
+  }, [state.assetCategories, assetCategoryUsageMap, search, colFilters, sort]);
+
   const filteredModalContacts = useMemo(() => {
     const contacts = activeStaffEntity?.contacts ?? [];
     const q = contactSearch.trim().toLowerCase();
@@ -459,7 +521,8 @@ export const ProjectConfigView: React.FC = () => {
     (tab === 'customers' && filteredCustomers.length === 0) ||
     (tab === 'vendors' && filteredVendors.length === 0) ||
     (tab === 'products' && filteredProducts.length === 0) ||
-    (tab === 'project-roles' && filteredProjectRoles.length === 0);
+    (tab === 'project-roles' && filteredProjectRoles.length === 0) ||
+    (tab === 'asset-categories' && filteredAssetCategories.length === 0);
 
   const renderStaffPreview = (contacts: ExternalContact[] = []) => {
     if (contacts.length === 0) {
@@ -483,10 +546,11 @@ export const ProjectConfigView: React.FC = () => {
     { id: 'vendors', label: 'Vendors', count: state.vendors.length },
     { id: 'products', label: 'Products', count: state.products.length },
     { id: 'project-roles', label: 'Project Roles', count: state.projectRoles.length },
+    { id: 'asset-categories', label: 'Asset Categories', count: state.assetCategories.length },
   ];
 
   const colSpanCount =
-    tab === 'products'
+    tab === 'products' || tab === 'asset-categories'
       ? editable
         ? 4
         : 3
@@ -556,6 +620,11 @@ export const ProjectConfigView: React.FC = () => {
                       { header: 'Priority Rank', example: 72, width: 16 },
                       { header: 'Description', example: 'Performs pre-go-live security review and compliance sign-off', width: 42 },
                     ]);
+                  } else if (tab === 'asset-categories') {
+                    downloadExcelTemplate('asset-categories-import-template.xlsx', 'Asset Categories', [
+                      { header: 'Name', example: 'Biometric Terminal', width: 26 },
+                      { header: 'Description', example: 'Fingerprint and facial access control terminals', width: 42 },
+                    ]);
                   } else {
                     downloadExcelTemplate('products-import-template.xlsx', 'Products', [
                       { header: 'Name', example: 'Fleet Core Suite', width: 24 },
@@ -594,14 +663,32 @@ export const ProjectConfigView: React.FC = () => {
         </div>
       )}
 
+      {tab === 'asset-categories' && (
+        <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-neutral-50/80 dark:bg-zinc-900/40 px-4 py-2.5 text-xs text-neutral-600 dark:text-neutral-400">
+          Configured Asset Categories populate dropdowns and filters in Asset Inventory. Renaming a category automatically updates linked assets.
+        </div>
+      )}
+
       <div className="rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-neutral-200 dark:border-zinc-800 text-xs font-medium">
-              <SortableTh label={tab === 'project-roles' ? 'Role Name' : 'Name'} sortKey="name" sort={sort} onSort={requestSort} className="py-3 px-4" />
+              <SortableTh
+                label={
+                  tab === 'project-roles'
+                    ? 'Role Name'
+                    : tab === 'asset-categories'
+                    ? 'Category Name'
+                    : 'Name'
+                }
+                sortKey="name"
+                sort={sort}
+                onSort={requestSort}
+                className="py-3 px-4"
+              />
               <SortableTh label={labels.sHeader} sortKey="secondary" sort={sort} onSort={requestSort} className="py-3 px-4" />
               <SortableTh label={labels.tHeader} sortKey="tertiary" sort={sort} onSort={requestSort} className="py-3 px-4" />
-              {tab !== 'products' && (
+              {tab !== 'products' && tab !== 'asset-categories' && (
                 <SortableTh label={labels.extraHeader} sortKey="extra" sort={sort} onSort={requestSort} className="py-3 px-4" />
               )}
               {editable && <th className="py-3 px-4 text-right text-neutral-500 dark:text-neutral-400 font-medium">Actions</th>}
@@ -617,7 +704,7 @@ export const ProjectConfigView: React.FC = () => {
                 <th className="py-2 px-3">
                   <ColumnFilterInput value={colFilters.tertiary} onChange={(v) => setColFilters((p) => ({ ...p, tertiary: v }))} placeholder={`Filter ${labels.tHeader.toLowerCase()}...`} />
                 </th>
-                {tab !== 'products' && (
+                {tab !== 'products' && tab !== 'asset-categories' && (
                   <th className="py-2 px-3">
                     <ColumnFilterInput value={colFilters.extra} onChange={(v) => setColFilters((p) => ({ ...p, extra: v }))} placeholder={`Filter ${labels.extraHeader.toLowerCase()}...`} />
                   </th>
@@ -803,6 +890,48 @@ export const ProjectConfigView: React.FC = () => {
                 );
               })}
 
+            {tab === 'asset-categories' &&
+              filteredAssetCategories.map((cat) => {
+                const usage = assetCategoryUsageMap.get(cat.name.trim().toLowerCase()) ?? {
+                  items: 0,
+                  units: 0,
+                };
+                return (
+                  <tr key={cat.id} className="hover:bg-neutral-50 dark:hover:bg-zinc-900/60">
+                    <td className="py-3 px-4 font-medium text-neutral-900 dark:text-neutral-100 flex items-center gap-2 whitespace-nowrap">
+                      <Tag className="h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                      <span>{cat.name}</span>
+                    </td>
+                    <td className="py-3 px-4 font-mono-tabular text-xs text-neutral-600 dark:text-neutral-300 whitespace-nowrap">
+                      {usage.items} {usage.items === 1 ? 'record' : 'records'} · {usage.units} unit{usage.units === 1 ? '' : 's'}
+                    </td>
+                    <td className="py-3 px-4 text-xs text-neutral-500 dark:text-neutral-400 max-w-md">
+                      {cat.description || '—'}
+                    </td>
+                    {editable && (
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(cat.id, cat.name, '', cat.description)}
+                          className="p-1.5 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                          aria-label={`Edit ${cat.name}`}
+                        >
+                          <Edit2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteAssetCategory(cat.id)}
+                          className="p-1.5 text-neutral-400 hover:text-red-600 dark:hover:text-red-400"
+                          aria-label={`Delete ${cat.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+
             {isEmpty && (
               <tr>
                 <td
@@ -837,10 +966,15 @@ export const ProjectConfigView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className={`grid grid-cols-1 ${tab === 'asset-categories' ? 'sm:grid-cols-2' : 'sm:grid-cols-3'} gap-3`}>
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
-                    {tab === 'project-roles' ? 'Role Name' : 'Name'} <span className="text-red-500">*</span>
+                    {tab === 'project-roles'
+                      ? 'Role Name'
+                      : tab === 'asset-categories'
+                      ? 'Category Name'
+                      : 'Name'}{' '}
+                    <span className="text-red-500">*</span>
                   </label>
                   <input
                     required
@@ -854,70 +988,78 @@ export const ProjectConfigView: React.FC = () => {
                         ? 'e.g. AWS Partner'
                         : tab === 'project-roles'
                         ? 'e.g. Solution Architect'
+                        : tab === 'asset-categories'
+                        ? 'e.g. Biometric Terminal'
                         : 'Product name'
                     }
                     className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
-                    {labels.sLabel}{' '}
-                    {(tab === 'products' || tab === 'project-roles') && (
-                      <span className="text-red-500">*</span>
+                {tab !== 'asset-categories' && (
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                      {labels.sLabel}{' '}
+                      {(tab === 'products' || tab === 'project-roles') && (
+                        <span className="text-red-500">*</span>
+                      )}
+                    </label>
+                    {tab === 'products' ? (
+                      <select
+                        required
+                        value={form.secondary}
+                        onChange={(e) => setForm({ ...form, secondary: e.target.value })}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                      >
+                        <option value="">Select a vendor...</option>
+                        {state.vendors.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : tab === 'project-roles' ? (
+                      <input
+                        required
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={form.secondary}
+                        onChange={(e) => setForm({ ...form, secondary: e.target.value })}
+                        className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        value={form.secondary}
+                        onChange={(e) => setForm({ ...form, secondary: e.target.value })}
+                        className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
+                      />
                     )}
-                  </label>
-                  {tab === 'products' ? (
-                    <select
-                      required
-                      value={form.secondary}
-                      onChange={(e) => setForm({ ...form, secondary: e.target.value })}
-                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-                    >
-                      <option value="">Select a vendor...</option>
-                      {state.vendors.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name}
-                        </option>
-                      ))}
-                    </select>
-                  ) : tab === 'project-roles' ? (
-                    <input
-                      required
-                      type="number"
-                      min={1}
-                      max={200}
-                      value={form.secondary}
-                      onChange={(e) => setForm({ ...form, secondary: e.target.value })}
-                      className="w-full font-mono-tabular rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-                    />
-                  ) : (
-                    <input
-                      type="text"
-                      value={form.secondary}
-                      onChange={(e) => setForm({ ...form, secondary: e.target.value })}
-                      className="w-full rounded-lg border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-black px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100"
-                    />
-                  )}
-                  {tab === 'products' && state.vendors.length === 0 && (
-                    <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
-                      Add a Vendor in the Vendors tab first.
-                    </p>
-                  )}
-                </div>
+                    {tab === 'products' && state.vendors.length === 0 && (
+                      <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                        Add a Vendor in the Vendors tab first.
+                      </p>
+                    )}
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
                     {labels.tLabel} {tab === 'products' && <span className="text-red-500">*</span>}
                   </label>
                   <input
                     required={tab === 'products'}
-                    type={tab === 'products' || tab === 'project-roles' ? 'text' : 'email'}
+                    type={
+                      tab === 'products' || tab === 'project-roles' || tab === 'asset-categories'
+                        ? 'text'
+                        : 'email'
+                    }
                     list={tab === 'products' ? 'product-category-suggestions' : undefined}
                     value={form.tertiary}
                     onChange={(e) => setForm({ ...form, tertiary: e.target.value })}
                     placeholder={
                       tab === 'products'
                         ? 'e.g. HSM / PKI / Cloud / Security'
-                        : tab === 'project-roles'
+                        : tab === 'project-roles' || tab === 'asset-categories'
                         ? 'Short description'
                         : 'Optional email'
                     }
