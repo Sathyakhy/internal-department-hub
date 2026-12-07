@@ -14,17 +14,14 @@ export function formatTenure(startDate?: string, endDate?: string | null): strin
   const start = parseLocalDate(startDate);
   if (!start) return 'N/A';
 
-  const end = endDate ? parseLocalDate(endDate) ?? new Date() : new Date();
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const end = endDate ? parseLocalDate(endDate) ?? today : today;
   if (end < start) return '< 1 mo';
 
-  let totalMonths =
-    (end.getFullYear() - start.getFullYear()) * 12 + (end.getMonth() - start.getMonth());
-  if (end.getDate() < start.getDate()) {
-    totalMonths -= 1;
-  }
-  totalMonths = Math.max(0, totalMonths);
-
-  if (totalMonths === 0) return '< 1 mo';
+  const totalMonths =
+    (end.getFullYear() - start.getFullYear()) * 12 + (end.getMonth() - start.getMonth()) + 1;
+  if (totalMonths <= 0) return '< 1 mo';
 
   const years = Math.floor(totalMonths / 12);
   const months = totalMonths % 12;
