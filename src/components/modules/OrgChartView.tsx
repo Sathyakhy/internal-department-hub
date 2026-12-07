@@ -140,31 +140,6 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-function orderCenterOutward<T>(ordered: T[]): T[] {
-  if (ordered.length <= 2) return [...ordered];
-
-  if (ordered.length % 2 === 1) {
-    const result: T[] = [ordered[0]];
-    for (let i = 1; i < ordered.length; i += 1) {
-      if (i % 2 === 1) {
-        result.unshift(ordered[i]);
-      } else {
-        result.push(ordered[i]);
-      }
-    }
-    return result;
-  }
-
-  const result: T[] = [ordered[0], ordered[1]];
-  for (let i = 2; i < ordered.length; i += 1) {
-    if (i % 2 === 0) {
-      result.unshift(ordered[i]);
-    } else {
-      result.push(ordered[i]);
-    }
-  }
-  return result;
-}
 
 function collectDescendantIds(userId: string, users: User[]): Set<string> {
   const activeUsers = users.filter((u) => u.isActive);
@@ -320,19 +295,41 @@ function buildOrgLayout(
     let children = rawChildNodes;
     if (depth === 0 && rawChildNodes.length > 1) {
       if (arrangement === 'balanced') {
-        const balancedOrdered = [...rawChildNodes].sort((a, b) => {
-          if (a.entry.kind !== b.entry.kind) return a.entry.kind === 'user' ? -1 : 1;
-          const aHasTeam = a.children.length > 0 ? 1 : 0;
-          const bHasTeam = b.children.length > 0 ? 1 : 0;
-          if (bHasTeam !== aHasTeam) return bHasTeam - aHasTeam;
-          if (a.entry.kind === 'user' && b.entry.kind === 'user') {
-            const rankCmp = compareUsersByRankAndJoinDate(a.entry.user, b.entry.user, posMap);
-            if (rankCmp !== 0) return rankCmp;
+        const getPosRank = (n: TreeNode): number => {
+          if (n.entry.kind === 'user') {
+            return n.entry.position?.priorityLevel ?? Number.NEGATIVE_INFINITY;
           }
-          if (b.teamSize !== a.teamSize) return b.teamSize - a.teamSize;
-          return 0;
+          return (
+            posTitlePriorityMap.get(n.entry.vacant.title.trim().toLowerCase()) ??
+            Number.NEGATIVE_INFINITY
+          );
+        };
+
+        const topRank = rawChildNodes.reduce(
+          (max, n) => (n.entry.kind === 'user' ? Math.max(max, getPosRank(n)) : max),
+          Number.NEGATIVE_INFINITY
+        );
+
+        children = [...rawChildNodes].sort((a, b) => {
+          if (a.entry.kind !== b.entry.kind) return a.entry.kind === 'user' ? -1 : 1;
+          const rankA = getPosRank(a);
+          const rankB = getPosRank(b);
+          if (rankB !== rankA) return rankB - rankA;
+
+          if (a.teamSize !== b.teamSize) {
+            // Within the top non-root rank (e.g. Managers), place smaller team before bigger team
+            // so the bigger team moves inward toward the middle while keeping strict rank L->R order.
+            if (rankA === topRank) {
+              return a.teamSize - b.teamSize;
+            }
+            return b.teamSize - a.teamSize;
+          }
+
+          if (b.subtreeWidth !== a.subtreeWidth) return b.subtreeWidth - a.subtreeWidth;
+          const nameA = a.entry.kind === 'user' ? a.entry.user.fullName : a.entry.vacant.title;
+          const nameB = b.entry.kind === 'user' ? b.entry.user.fullName : b.entry.vacant.title;
+          return nameA.localeCompare(nameB);
         });
-        children = orderCenterOutward(balancedOrdered);
       } else if (arrangement === 'rank-rtl') {
         children = [...rawChildNodes].reverse();
       } else {
@@ -516,13 +513,20 @@ function buildOrgLayout(
       cursorX += child.subtreeWidth + H_GAP;
     }
 
-    // Center root node over the midpoint of its direct reports' card centers
-    // so the T-junction stem meets the horizontal crossbar symmetrically.
+    // Center root node over the midpoint of its direct reports' card centers,
+    // snapping to the middle child if already within 24px to avoid awkward tiny jogs.
     const firstChild = root.children[0];
     const lastChild = root.children[root.children.length - 1];
     const firstCenter = firstChild.x + NODE_WIDTH / 2;
     const lastCenter = lastChild.x + NODE_WIDTH / 2;
-    root.x = (firstCenter + lastCenter) / 2 - NODE_WIDTH / 2;
+    const midpointX = (firstCenter + lastCenter) / 2 - NODE_WIDTH / 2;
+
+    if (root.children.length % 2 === 1) {
+      const centerChild = root.children[Math.floor(root.children.length / 2)];
+      root.x = Math.abs(midpointX - centerChild.x) <= 24 ? centerChild.x : midpointX;
+    } else {
+      root.x = midpointX;
+    }
   };
 
   // Lay out roots from x=0 first, then tightly frame the canvas around actual visual bounds
@@ -1584,17 +1588,6 @@ export const OrgChartView: React.FC = () => {
             user.id !== dragSession.userId &&
             !invalidDropUserIds.has(user.id);
 
-          const tierAccentCls =
-            node.depth === 0
-              ? forcedLight
-                ? 'border-t-[3px] border-t-blue-600'
-                : 'border-t-[3px] border-t-blue-600 dark:border-t-blue-500'
-              : node.children.length > 0
-              ? forcedLight
-                ? 'border-t-[3px] border-t-sky-500'
-                : 'border-t-[3px] border-t-sky-500 dark:border-t-sky-400'
-              : '';
-
           return (
             <div
               key={user.id}
@@ -1635,7 +1628,7 @@ export const OrgChartView: React.FC = () => {
                 height: NODE_HEIGHT,
                 paddingTop: CARD_TOP_PAD,
               }}
-              className={`group absolute rounded-xl border px-2 pb-1.5 flex flex-col items-center text-center overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${tierAccentCls} ${
+              className={`group absolute rounded-xl border px-2 pb-1.5 flex flex-col items-center text-center overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                 forcedLight
                   ? 'border-slate-300 bg-white shadow-xs'
                   : effectiveEditMode
@@ -1775,7 +1768,7 @@ export const OrgChartView: React.FC = () => {
               type="button"
               onClick={() => setArrangement('balanced')}
               aria-pressed={arrangement === 'balanced'}
-              title="Keep team managers centered and balance peers outward by position rank and seniority"
+              title="Arrange by position rank L→R (ignoring seniority) with Manager small-to-big team progression"
               className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                 arrangement === 'balanced'
                   ? 'bg-white dark:bg-zinc-800 text-blue-600 dark:text-blue-400 shadow-xs'
