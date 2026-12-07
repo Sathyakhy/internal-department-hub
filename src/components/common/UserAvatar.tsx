@@ -49,7 +49,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({ name, avatarUrl, size = 
     setFittedSrc(avatarUrl);
     if (!avatarUrl) return;
     let cancelled = false;
-    fitPortraitUrlToSquare(avatarUrl, 192).then((nextUrl) => {
+    fitPortraitUrlToSquare(avatarUrl).then((nextUrl) => {
       if (!cancelled) setFittedSrc(nextUrl);
     });
     return () => {

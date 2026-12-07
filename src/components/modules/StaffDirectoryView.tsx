@@ -1,5 +1,24 @@
 import React, { useMemo, useState } from 'react';
-import { Award, Briefcase, Download, Edit2, LayoutGrid, List, Mail, Plus, Search, Trash2, UserPlus, X } from 'lucide-react';
+import {
+  Award,
+  Briefcase,
+  Download,
+  Edit2,
+  Eye,
+  FileText,
+  LayoutGrid,
+  List,
+  Mail,
+  MapPin,
+  Phone,
+  Plus,
+  Search,
+  Trash2,
+  UserCheck,
+  UserPlus,
+  X,
+  ZoomIn,
+} from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { PositionHistoryChangeType, PositionHistoryEntry, User } from '../../types';
 import { downloadExcelTemplate } from '../../utils/excel';
@@ -32,6 +51,8 @@ export const StaffDirectoryView: React.FC = () => {
   const [showInactive, setShowInactive] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
+  const [photoPreview, setPhotoPreview] = useState<{ name: string; url: string } | null>(null);
 
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
   const [deptFilter, setDeptFilter] = useState<string>('all');
@@ -228,6 +249,19 @@ export const StaffDirectoryView: React.FC = () => {
 
 
   const filteredUsers = useMemo(() => processedUsers.map((r) => r.user), [processedUsers]);
+
+  const selectedProfileUser = useMemo(
+    () => (selectedProfileId ? state.users.find((u) => u.id === selectedProfileId) : undefined),
+    [selectedProfileId, state.users]
+  );
+
+  const selectedProfileDirectReports = useMemo(() => {
+    if (!selectedProfileUser) return [];
+    return sortUsersByRankAndJoinDate(
+      state.users.filter((u) => u.isActive && u.managerId === selectedProfileUser.id),
+      state.positions
+    );
+  }, [selectedProfileUser, state.users, state.positions]);
 
 
   const openCreateModal = () => {
@@ -637,20 +671,29 @@ export const StaffDirectoryView: React.FC = () => {
       {/* Staff View: Cards or Table */}
       {processedUsers.length > 0 ? (
         viewMode === 'cards' ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
             {processedUsers.map(({ user, pos, mgr, mentor, roleNames }) => (
               <div
                 key={user.id}
-                className={`rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-5 flex flex-col justify-between ${
+                role="button"
+                tabIndex={0}
+                onClick={() => setSelectedProfileId(user.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setSelectedProfileId(user.id);
+                  }
+                }}
+                className={`group rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-4 flex flex-col justify-between cursor-pointer hover:border-sky-400 dark:hover:border-sky-500 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
                   !user.isActive ? 'opacity-65' : ''
                 }`}
               >
                 <div>
-                  <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start justify-between gap-2.5">
                     <div className="flex items-center gap-3 min-w-0">
                       <UserAvatar name={user.fullName} avatarUrl={user.avatarUrl} size="lg" />
                       <div className="min-w-0">
-                        <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate">
+                        <h3 className="text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100 truncate group-hover:text-sky-600 dark:group-hover:text-sky-400 transition-colors">
                           {user.fullName}
                         </h3>
                         <p className="text-xs font-medium text-sky-600 dark:text-sky-400 truncate">
@@ -662,47 +705,58 @@ export const StaffDirectoryView: React.FC = () => {
                       </div>
                     </div>
 
-                    {editable && (
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(user)}
-                          className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-zinc-900"
-                          aria-label={`Edit ${user.fullName}`}
-                        >
-                          <Edit2 className="h-3.5 w-3.5" />
-                        </button>
-                        {user.id !== currentUser.id && (
+                    <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProfileId(user.id)}
+                        title={`View ${user.fullName}'s profile`}
+                        aria-label={`View ${user.fullName}'s profile`}
+                        className="p-1.5 rounded-lg text-neutral-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-neutral-100 dark:hover:bg-zinc-900"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                      </button>
+                      {editable && (
+                        <>
                           <button
                             type="button"
-                            onClick={() => deleteStaff(user.id)}
-                            className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
-                            aria-label={`Delete ${user.fullName}`}
+                            onClick={() => openEditModal(user)}
+                            className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-zinc-900"
+                            aria-label={`Edit ${user.fullName}`}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Edit2 className="h-3.5 w-3.5" />
                           </button>
-                        )}
-                      </div>
-                    )}
+                          {user.id !== currentUser.id && (
+                            <button
+                              type="button"
+                              onClick={() => deleteStaff(user.id)}
+                              className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
+                              aria-label={`Delete ${user.fullName}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="mt-4 space-y-1.5 text-xs text-neutral-600 dark:text-neutral-400">
+                  <div className="mt-3 space-y-1 text-xs text-neutral-600 dark:text-neutral-400">
                     <div className="flex items-center gap-2 truncate">
                       <Mail className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
                       <span className="truncate">{user.email}</span>
                     </div>
-                    <div>
+                    <div className="truncate">
                       Manager: <span className="text-neutral-800 dark:text-neutral-200">{mgr?.fullName ?? 'Root (None)'}</span>
                     </div>
                     {mentor && (
-                      <div>
+                      <div className="truncate">
                         Mentor: <span className="text-amber-600 dark:text-amber-400">{mentor.fullName}</span>
                       </div>
                     )}
                   </div>
                 </div>
 
-                <div className="mt-4 pt-3 border-t border-neutral-100 dark:border-zinc-800 flex items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+                <div className="mt-3 pt-2.5 border-t border-neutral-100 dark:border-zinc-800 flex items-center justify-between gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
                   <span className="truncate">{roleNames || 'No roles'}</span>
                   <span className="font-mono-tabular shrink-0">
                     {user.startDate ? `${user.startDate} · ${formatTenure(user.startDate)}` : 'No start date'}
@@ -766,7 +820,7 @@ export const StaffDirectoryView: React.FC = () => {
                     onSort={requestSort}
                     className="py-3 px-4"
                   />
-                  {editable && <th className="py-3 px-4 text-right font-medium">Actions</th>}
+                  <th className="py-3 px-4 text-right font-medium">Actions</th>
                 </tr>
                 {showColFilters && (
                   <tr className="border-b border-neutral-200 dark:border-zinc-800 bg-neutral-50/60 dark:bg-zinc-900/40">
@@ -826,7 +880,7 @@ export const StaffDirectoryView: React.FC = () => {
                         placeholder="Filter status..."
                       />
                     </th>
-                    {editable && <th className="p-2" />}
+                    <th className="p-2" />
                   </tr>
                 )}
               </thead>
@@ -834,7 +888,8 @@ export const StaffDirectoryView: React.FC = () => {
                 {processedUsers.map(({ user, pos, mgr, roleNames, statusLabel, posTitle }) => (
                   <tr
                     key={user.id}
-                    className={`hover:bg-neutral-50 dark:hover:bg-zinc-900/60 transition-colors ${
+                    onClick={() => setSelectedProfileId(user.id)}
+                    className={`cursor-pointer hover:bg-neutral-50 dark:hover:bg-zinc-900/60 transition-colors ${
                       !user.isActive ? 'opacity-65' : ''
                     }`}
                   >
@@ -897,30 +952,41 @@ export const StaffDirectoryView: React.FC = () => {
                         {statusLabel}
                       </span>
                     </td>
-                    {editable && (
-                      <td className="py-3 px-4 text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(user)}
-                            className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-zinc-900"
-                            aria-label={`Edit ${user.fullName}`}
-                          >
-                            <Edit2 className="h-3.5 w-3.5" />
-                          </button>
-                          {user.id !== currentUser.id && (
+                    <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedProfileId(user.id)}
+                          title={`View ${user.fullName}'s profile`}
+                          aria-label={`View ${user.fullName}'s profile`}
+                          className="p-1.5 rounded-lg text-neutral-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-neutral-100 dark:hover:bg-zinc-900"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                        </button>
+                        {editable && (
+                          <>
                             <button
                               type="button"
-                              onClick={() => deleteStaff(user.id)}
-                              className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
-                              aria-label={`Delete ${user.fullName}`}
+                              onClick={() => openEditModal(user)}
+                              className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-zinc-900"
+                              aria-label={`Edit ${user.fullName}`}
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Edit2 className="h-3.5 w-3.5" />
                             </button>
-                          )}
-                        </div>
-                      </td>
-                    )}
+                            {user.id !== currentUser.id && (
+                              <button
+                                type="button"
+                                onClick={() => deleteStaff(user.id)}
+                                className="p-1.5 rounded-lg text-neutral-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
+                                aria-label={`Delete ${user.fullName}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1187,9 +1253,9 @@ export const StaffDirectoryView: React.FC = () => {
                     previewAspect="square"
                     previewFit="cover"
                     optimizeOptions={{
-                      maxWidth: 400,
-                      maxHeight: 400,
-                      quality: 0.88,
+                      maxWidth: 2400,
+                      maxHeight: 2400,
+                      quality: 0.94,
                       squareCoverCrop: true,
                       trimBorder: true,
                     }}
@@ -1613,6 +1679,327 @@ export const StaffDirectoryView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Staff Profile Quick-View Drawer */}
+      {selectedProfileUser && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div className="fixed inset-0 bg-black/60" onClick={() => setSelectedProfileId(null)} />
+          <div className="relative z-10 w-full max-w-md bg-white dark:bg-[#0A0A0C] border-l border-neutral-200 dark:border-zinc-800 h-full flex flex-col shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-neutral-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
+                <FileText className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                <span>Staff Profile</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {editable && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = selectedProfileUser;
+                      setSelectedProfileId(null);
+                      openEditModal(target);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-zinc-900"
+                  >
+                    <Edit2 className="h-3 w-3" />
+                    <span>Edit</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedProfileId(null)}
+                  className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                  aria-label="Close staff profile"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {(() => {
+                const pos = state.positions.find((p) => p.id === selectedProfileUser.positionId);
+                const mgr = selectedProfileUser.managerId
+                  ? state.users.find((u) => u.id === selectedProfileUser.managerId)
+                  : undefined;
+                const mentor = selectedProfileUser.mentorId
+                  ? state.users.find((u) => u.id === selectedProfileUser.mentorId)
+                  : undefined;
+                const roleNames = selectedProfileUser.roleIds
+                  .map((rid) => state.roles.find((r) => r.id === rid)?.name)
+                  .filter(Boolean)
+                  .join(', ');
+                const history = sortHistoryNewestFirst(selectedProfileUser.positionHistory ?? []);
+                const certs = state.enrollments.filter(
+                  (e) => e.userId === selectedProfileUser.id && e.passed
+                );
+
+                return (
+                  <>
+                    <div className="flex items-center gap-3.5">
+                      {selectedProfileUser.avatarUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPhotoPreview({
+                              name: selectedProfileUser.fullName,
+                              url: selectedProfileUser.avatarUrl,
+                            })
+                          }
+                          title="View full-resolution photo"
+                          className="group relative shrink-0 rounded-full focus:outline-none focus:ring-2 focus:ring-sky-500"
+                        >
+                          <UserAvatar
+                            name={selectedProfileUser.fullName}
+                            avatarUrl={selectedProfileUser.avatarUrl}
+                            size="xl"
+                          />
+                          <span className="absolute -bottom-0.5 -right-0.5 h-5 w-5 rounded-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-zinc-700 flex items-center justify-center text-neutral-600 dark:text-neutral-300 shadow-xs group-hover:text-sky-600 dark:group-hover:text-sky-400">
+                            <ZoomIn className="h-3 w-3" />
+                          </span>
+                        </button>
+                      ) : (
+                        <UserAvatar
+                          name={selectedProfileUser.fullName}
+                          avatarUrl={selectedProfileUser.avatarUrl}
+                          size="xl"
+                        />
+                      )}
+
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <h3 className="text-base font-display font-bold text-neutral-900 dark:text-neutral-100 truncate">
+                            {selectedProfileUser.fullName}
+                          </h3>
+                          {!selectedProfileUser.isActive && (
+                            <span className="px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-zinc-800 text-[10px] font-medium text-neutral-500">
+                              Inactive
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs font-medium text-sky-600 dark:text-sky-400 truncate">
+                          {pos?.title ??
+                            (selectedProfileUser.roleIds.includes('role-admin')
+                              ? 'Administrator'
+                              : 'Unassigned Position')}
+                          {pos?.level ? ` · ${pos.level}` : ''}
+                        </p>
+                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
+                          {selectedProfileUser.department} · Started{' '}
+                          <span className="font-mono-tabular">
+                            {selectedProfileUser.startDate || '—'}
+                            {selectedProfileUser.startDate
+                              ? ` (${formatTenure(selectedProfileUser.startDate)})`
+                              : ''}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    {selectedProfileUser.bio && (
+                      <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                        {selectedProfileUser.bio}
+                      </p>
+                    )}
+
+                    <div className="space-y-2 pt-3 border-t border-neutral-100 dark:border-zinc-800 text-xs">
+                      <div className="flex items-center gap-2.5 text-neutral-600 dark:text-neutral-300">
+                        <Mail className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                        <span className="truncate">{selectedProfileUser.email}</span>
+                      </div>
+                      <div className="flex items-center gap-2.5 text-neutral-600 dark:text-neutral-300">
+                        <Phone className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                        <span className="font-mono-tabular">
+                          {selectedProfileUser.phone || 'Not provided'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2.5 text-neutral-600 dark:text-neutral-300">
+                        <MapPin className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                        <span>{selectedProfileUser.location || 'HQ'}</span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5 pt-3 border-t border-neutral-100 dark:border-zinc-800 text-xs">
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                            Direct Manager
+                          </span>
+                          <div className="mt-0.5 font-medium text-neutral-900 dark:text-neutral-100">
+                            {mgr ? (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedProfileId(mgr.id)}
+                                className="text-left hover:text-sky-600 dark:hover:text-sky-400 underline-offset-2 hover:underline"
+                              >
+                                {mgr.fullName}
+                              </button>
+                            ) : (
+                              'Root (None)'
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                            Assigned Mentor
+                          </span>
+                          <div className="mt-0.5 font-medium text-neutral-900 dark:text-neutral-100 flex items-center gap-1">
+                            <UserCheck className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400 shrink-0" />
+                            {mentor ? (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedProfileId(mentor.id)}
+                                className="text-left hover:text-sky-600 dark:hover:text-sky-400 underline-offset-2 hover:underline truncate"
+                              >
+                                {mentor.fullName}
+                              </button>
+                            ) : (
+                              <span className="text-neutral-400 font-normal">None assigned</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                          System Roles
+                        </span>
+                        <div className="mt-0.5 text-neutral-800 dark:text-neutral-200">
+                          {roleNames || 'No roles assigned'}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                          Direct Reports
+                        </span>
+                        <div className="mt-1 flex flex-wrap gap-1.5">
+                          {selectedProfileDirectReports.map((rep) => (
+                            <button
+                              key={rep.id}
+                              type="button"
+                              onClick={() => setSelectedProfileId(rep.id)}
+                              className="px-2 py-0.5 rounded-md border border-neutral-200 dark:border-zinc-800 hover:border-sky-500 text-neutral-700 dark:text-neutral-200"
+                            >
+                              {rep.fullName}
+                            </button>
+                          ))}
+                          {selectedProfileDirectReports.length === 0 && (
+                            <span className="text-neutral-400">No direct reports</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {history.length > 0 && (
+                      <div className="space-y-2.5 pt-3 border-t border-neutral-100 dark:border-zinc-800">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                          <Briefcase className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                          <span>Career &amp; Promotion History</span>
+                        </div>
+                        <div className="relative ml-2 pl-4 space-y-2.5">
+                          {history.map((entry, idx) => (
+                            <div key={entry.id} className="relative">
+                              {idx < history.length - 1 && (
+                                <span
+                                  aria-hidden="true"
+                                  className="absolute -left-4 top-2.5 bottom-[-12px] w-px bg-neutral-200 dark:bg-zinc-800"
+                                />
+                              )}
+                              <span
+                                aria-hidden="true"
+                                className={`absolute -left-[19px] top-1 h-2 w-2 rounded-full ${
+                                  entry.isCurrent
+                                    ? 'bg-sky-600 dark:bg-sky-400'
+                                    : entry.changeType === 'Promotion'
+                                    ? 'bg-amber-500 dark:bg-amber-400'
+                                    : 'bg-neutral-400 dark:bg-zinc-600'
+                                }`}
+                              />
+                              <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                                {entry.title}
+                              </div>
+                              <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                                {entry.changeType} · {entry.department}
+                              </div>
+                              <div className="text-[11px] text-neutral-500 dark:text-neutral-400 font-mono-tabular">
+                                {formatMonthYear(entry.startDate)} –{' '}
+                                {entry.isCurrent ? 'Present' : formatMonthYear(entry.endDate)} ·{' '}
+                                {formatTenure(entry.startDate, entry.isCurrent ? null : entry.endDate)}
+                              </div>
+                              {entry.notes && (
+                                <p className="text-[11px] text-neutral-600 dark:text-neutral-400 mt-0.5">
+                                  {entry.notes}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {certs.length > 0 && (
+                      <div className="space-y-2 pt-3 border-t border-neutral-100 dark:border-zinc-800">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                          <Award className="h-3.5 w-3.5 text-amber-500" />
+                          <span>Earned Certifications ({certs.length})</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {certs.map((enr) => {
+                            const crs = state.courses.find((c) => c.id === enr.courseId);
+                            return (
+                              <div
+                                key={enr.id}
+                                className="rounded-lg border border-neutral-200 dark:border-zinc-800 px-2.5 py-1.5 text-xs flex items-center justify-between gap-2"
+                              >
+                                <span className="font-medium text-neutral-800 dark:text-neutral-200 truncate">
+                                  {crs?.title ?? 'Course'}
+                                </span>
+                                <span className="text-[11px] font-mono-tabular text-neutral-400 shrink-0">
+                                  {enr.completedAt?.slice(0, 10) ?? ''}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Resolution Portrait Lightbox */}
+      {photoPreview && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/80" onClick={() => setPhotoPreview(null)} />
+          <div className="relative z-10 max-w-2xl rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-3 shadow-2xl">
+            <div className="flex items-center justify-between gap-3 pb-2.5 px-1">
+              <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100 truncate">
+                {photoPreview.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPhotoPreview(null)}
+                className="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                aria-label="Close photo preview"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <img
+              src={photoPreview.url}
+              alt={photoPreview.name}
+              referrerPolicy="no-referrer"
+              className="max-h-[78vh] max-w-[85vw] rounded-lg object-contain bg-neutral-100 dark:bg-zinc-900"
+            />
           </div>
         </div>
       )}

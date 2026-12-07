@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { toJpeg } from 'html-to-image';
+import { toPng } from 'html-to-image';
 import { jsPDF } from 'jspdf';
 import {
   AlertTriangle,
+  Award,
+  Briefcase,
   Download,
   FileImage,
   FileText,
@@ -19,11 +21,13 @@ import {
   UserPlus,
   Users,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { Position, User, VacantRole } from '../../types';
 import { compareUsersByRankAndJoinDate, sortUsersByRankAndJoinDate } from '../../utils/orgSort';
 import { fitPortraitUrlToSquare } from '../../utils/imageUpload';
+import { formatMonthYear, formatTenure } from '../../utils/tenure';
 import { UserAvatar } from '../common/UserAvatar';
 
 const PHOTO_SIZE = 64;
@@ -32,19 +36,20 @@ const NODE_HEIGHT = 148;
 const CARD_TOP_PAD = 10;
 const AVATAR_CENTER_OFFSET_Y = CARD_TOP_PAD + PHOTO_SIZE / 2; // 42px
 
-const H_GAP = 32;
-const V_GAP_TOP = 54;
-const V_GAP_CHAIN = 22;
+const H_GAP = 44;
+const V_GAP_TOP = 48;
+const V_GAP_CHAIN = 24;
 const STACK_INDENT = 28;
 const RAIL_GAP = 22;
-const GRID_COL_GAP = 32;
+const GRID_COL_GAP = 22;
 
-// A4 Landscape 1.414:1 base dimensions with equal 48px margins on all sides
-const CANVAS_MARGIN = 48;
-const A4_BASE_WIDTH = 1684;
-const A4_BASE_HEIGHT = 1190;
-const BANNER_HEIGHT = 64;
-const TREE_START_Y = CANVAS_MARGIN + BANNER_HEIGHT + 32; // 144px
+type OrgArrangement = 'balanced' | 'rank-ltr' | 'rank-rtl';
+
+// Tight outer margin around actual chart bounds (avoids excessive blank whitespace)
+const CANVAS_MARGIN = 20;
+const MIN_CANVAS_CONTENT_WIDTH = 440;
+const BANNER_HEIGHT = 50;
+const TREE_START_Y = CANVAS_MARGIN + BANNER_HEIGHT + 20; // 90px
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
@@ -135,17 +140,29 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-function orderCenterOutward<T>(sortedDescending: T[]): T[] {
-  const result: T[] = [];
-  sortedDescending.forEach((item, index) => {
-    if (index === 0) {
-      result.push(item);
-    } else if (index % 2 === 1) {
-      result.push(item);
-    } else {
-      result.unshift(item);
+function orderCenterOutward<T>(ordered: T[]): T[] {
+  if (ordered.length <= 2) return [...ordered];
+
+  if (ordered.length % 2 === 1) {
+    const result: T[] = [ordered[0]];
+    for (let i = 1; i < ordered.length; i += 1) {
+      if (i % 2 === 1) {
+        result.unshift(ordered[i]);
+      } else {
+        result.push(ordered[i]);
+      }
     }
-  });
+    return result;
+  }
+
+  const result: T[] = [ordered[0], ordered[1]];
+  for (let i = 2; i < ordered.length; i += 1) {
+    if (i % 2 === 0) {
+      result.unshift(ordered[i]);
+    } else {
+      result.push(ordered[i]);
+    }
+  }
   return result;
 }
 
@@ -174,14 +191,20 @@ function collectDescendantIds(userId: string, users: User[]): Set<string> {
   return descendants;
 }
 
-function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Position[]) {
+function buildOrgLayout(
+  users: User[],
+  vacantRoles: VacantRole[],
+  positions: Position[],
+  showMentorship = false,
+  arrangement: OrgArrangement = 'balanced'
+) {
   const activeUsers = users.filter((u) => u.isActive);
   if (activeUsers.length === 0 && vacantRoles.length === 0) {
     return {
       nodes: [] as TreeNode[],
       edges: [] as EdgeSpec[],
-      width: A4_BASE_WIDTH,
-      height: A4_BASE_HEIGHT,
+      width: 640,
+      height: 360,
       nodeMap: new Map<string, TreeNode>(),
     };
   }
@@ -240,14 +263,24 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
     vacantChildrenMap.set(mgrId, list);
   }
 
+  const posTitlePriorityMap = new Map<string, number>();
+  for (const p of positions) {
+    posTitlePriorityMap.set(p.title.trim().toLowerCase(), p.priorityLevel);
+  }
+
   const sortSiblings = (siblings: User[]): User[] =>
     [...siblings].sort((a, b) => compareUsersByRankAndJoinDate(a, b, posMap));
 
   const sortVacants = (items: VacantRole[]): VacantRole[] =>
-    [...items].sort((a, b) => a.title.localeCompare(b.title));
+    [...items].sort((a, b) => {
+      const pA = posTitlePriorityMap.get(a.title.trim().toLowerCase()) ?? -1;
+      const pB = posTitlePriorityMap.get(b.title.trim().toLowerCase()) ?? -1;
+      if (pB !== pA) return pB - pA;
+      return a.title.localeCompare(b.title);
+    });
 
   // Build nodes bottom-up with balanced 2-column sub-grids for >=4 direct reports
-  // and center-outward Tier-2 column ordering under root nodes.
+  // and either balanced center-anchored or strict L->R rank Tier-2 ordering under root nodes.
   const buildNode = (entry: TreeEntry, depth: number, visitedInBranch: Set<string>): TreeNode => {
     if (entry.kind === 'vacant') {
       return {
@@ -284,21 +317,28 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
       ),
     ];
 
-    // Symmetrical Column Balancing: under Department Head (depth 0), sort Tier-2 columns
-    // descending by total team size and arrange center-outward.
-    const children =
-      depth === 0 && rawChildNodes.length > 1
-        ? orderCenterOutward(
-            [...rawChildNodes].sort((a, b) => {
-              if (b.teamSize !== a.teamSize) return b.teamSize - a.teamSize;
-              if (a.entry.kind !== b.entry.kind) return a.entry.kind === 'user' ? -1 : 1;
-              if (a.entry.kind === 'user' && b.entry.kind === 'user') {
-                return compareUsersByRankAndJoinDate(a.entry.user, b.entry.user, posMap);
-              }
-              return 0;
-            })
-          )
-        : rawChildNodes;
+    let children = rawChildNodes;
+    if (depth === 0 && rawChildNodes.length > 1) {
+      if (arrangement === 'balanced') {
+        const balancedOrdered = [...rawChildNodes].sort((a, b) => {
+          if (a.entry.kind !== b.entry.kind) return a.entry.kind === 'user' ? -1 : 1;
+          const aHasTeam = a.children.length > 0 ? 1 : 0;
+          const bHasTeam = b.children.length > 0 ? 1 : 0;
+          if (bHasTeam !== aHasTeam) return bHasTeam - aHasTeam;
+          if (a.entry.kind === 'user' && b.entry.kind === 'user') {
+            const rankCmp = compareUsersByRankAndJoinDate(a.entry.user, b.entry.user, posMap);
+            if (rankCmp !== 0) return rankCmp;
+          }
+          if (b.teamSize !== a.teamSize) return b.teamSize - a.teamSize;
+          return 0;
+        });
+        children = orderCenterOutward(balancedOrdered);
+      } else if (arrangement === 'rank-rtl') {
+        children = [...rawChildNodes].reverse();
+      } else {
+        children = [...rawChildNodes];
+      }
+    }
 
     const teamSize = 1 + children.reduce((sum, c) => sum + c.teamSize, 0);
 
@@ -380,14 +420,14 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
 
     // 1..3 direct reports: vertical stack <= 3 tiers
     const useRail = children.length >= 2;
-    const childIndent = useRail ? STACK_INDENT : 0;
-    let relLeft = 0;
+    let relLeft = useRail ? Math.min(0, STACK_INDENT - RAIL_GAP) : 0;
     let relRight = NODE_WIDTH;
     let totalHeight = NODE_HEIGHT;
 
     for (const child of children) {
-      relLeft = Math.min(relLeft, childIndent + child.relLeft);
-      relRight = Math.max(relRight, childIndent + child.relRight);
+      const childXOffset = useRail ? STACK_INDENT - child.relLeft : 0;
+      relLeft = Math.min(relLeft, childXOffset + child.relLeft);
+      relRight = Math.max(relRight, childXOffset + child.relRight);
       totalHeight += V_GAP_CHAIN + child.subtreeHeight;
     }
 
@@ -419,7 +459,9 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
     })),
   ];
 
-  const rootNodes = rootEntries.map((r) => buildNode(r, 0, new Set()));
+  const orderedRootEntries =
+    arrangement === 'rank-rtl' ? [...rootEntries].reverse() : rootEntries;
+  const rootNodes = orderedRootEntries.map((r) => buildNode(r, 0, new Set()));
 
   const assignSubtreePositions = (node: TreeNode, nodeX: number, nodeY: number) => {
     node.x = nodeX;
@@ -448,10 +490,10 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
     }
 
     const useRail = node.children.length >= 2;
-    const childX = nodeX + (useRail ? STACK_INDENT : 0);
     let cursorY = nodeY + NODE_HEIGHT + V_GAP_CHAIN;
 
     for (const child of node.children) {
+      const childX = useRail ? nodeX + STACK_INDENT - child.relLeft : nodeX;
       assignSubtreePositions(child, childX, cursorY);
       cursorY += child.subtreeHeight + V_GAP_CHAIN;
     }
@@ -474,45 +516,20 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
       cursorX += child.subtreeWidth + H_GAP;
     }
 
-    // Center root node over its own subtree span so it aligns with the
-    // centered "Department Structure" title regardless of asymmetric child widths.
-    root.x = startX + (root.subtreeWidth - NODE_WIDTH) / 2;
+    // Center root node over the midpoint of its direct reports' card centers
+    // so the T-junction stem meets the horizontal crossbar symmetrically.
+    const firstChild = root.children[0];
+    const lastChild = root.children[root.children.length - 1];
+    const firstCenter = firstChild.x + NODE_WIDTH / 2;
+    const lastCenter = lastChild.x + NODE_WIDTH / 2;
+    root.x = (firstCenter + lastCenter) / 2 - NODE_WIDTH / 2;
   };
 
-  const totalRootsWidth =
-    rootNodes.reduce((sum, r) => sum + r.subtreeWidth, 0) + H_GAP * Math.max(0, rootNodes.length - 1);
-
-  // Measure preliminary height to determine A4 Landscape (1.414:1) canvas with equal 48px margins
-  let tempCursor = CANVAS_MARGIN;
+  // Lay out roots from x=0 first, then tightly frame the canvas around actual visual bounds
+  let tempCursor = 0;
   for (const r of rootNodes) {
     assignRootPositions(r, tempCursor);
     tempCursor += r.subtreeWidth + H_GAP;
-  }
-
-  let rawMaxBottom = TREE_START_Y + NODE_HEIGHT;
-  const scanHeight = (node: TreeNode) => {
-    rawMaxBottom = Math.max(rawMaxBottom, node.y + NODE_HEIGHT);
-    for (const c of node.children) scanHeight(c);
-  };
-  for (const r of rootNodes) scanHeight(r);
-
-  const minWidth = Math.max(A4_BASE_WIDTH, totalRootsWidth + CANVAS_MARGIN * 2);
-  const minHeight = Math.max(A4_BASE_HEIGHT, rawMaxBottom + CANVAS_MARGIN);
-  const canvasWidth = Math.max(minWidth, Math.round(minHeight * Math.SQRT2));
-  const canvasHeight = Math.round(canvasWidth / Math.SQRT2);
-
-  // Center horizontally inside the A4 Landscape frame while preserving >= 48px margins
-  const forestStartX = Math.max(CANVAS_MARGIN, Math.round((canvasWidth - totalRootsWidth) / 2));
-  let rootCursor = forestStartX;
-  for (const r of rootNodes) {
-    assignRootPositions(r, rootCursor);
-    rootCursor += r.subtreeWidth + H_GAP;
-  }
-
-  // Keep a single root node strictly aligned on the exact canvas centerline
-  // directly beneath the centered "Department Structure" title.
-  if (rootNodes.length === 1) {
-    rootNodes[0].x = Math.round(canvasWidth / 2 - NODE_WIDTH / 2);
   }
 
   const flatNodes: TreeNode[] = [];
@@ -532,8 +549,8 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
 
     if (node.depth === 0) {
       const fromX = node.x + NODE_WIDTH / 2;
-      const fromY = node.y + NODE_HEIGHT + 4;
-      const midY = fromY + 22;
+      const fromY = node.y + NODE_HEIGHT;
+      const midY = fromY + Math.round(V_GAP_TOP / 2);
 
       for (const child of node.children) {
         const toX = child.x + NODE_WIDTH / 2;
@@ -564,7 +581,7 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
     // 2-Column Sub-Grid (>= 4 direct reports): central vertical spine + left/right branches
     if (node.children.length >= 4) {
       const spineX = node.x + NODE_WIDTH / 2;
-      const spineStartY = node.y + NODE_HEIGHT + 4;
+      const spineStartY = node.y + NODE_HEIGHT;
       const lastChild = node.children[node.children.length - 1];
       const secondLastChild = node.children[node.children.length - 2];
       const lastRowY = Math.max(
@@ -601,11 +618,11 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
         id: `mgr-${node.entry.id}-${child.entry.id}`,
         kind: 'straight-down',
         x: node.x + NODE_WIDTH / 2,
-        fromY: node.y + NODE_HEIGHT + 4,
+        fromY: node.y + NODE_HEIGHT,
         toY: child.y,
       });
     } else {
-      const railX = node.children[0].x - RAIL_GAP;
+      const railX = node.x + STACK_INDENT - RAIL_GAP;
       const railStartY = node.y + NODE_HEIGHT + 4;
       const lastChild = node.children[node.children.length - 1];
       const railEndY = lastChild.y + AVATAR_CENTER_OFFSET_Y;
@@ -648,6 +665,69 @@ function buildOrgLayout(users: User[], vacantRoles: VacantRole[], positions: Pos
     }
   }
 
+  // Compute exact tight visual bounds across all placed nodes & connector lines
+  let minVisualX = Number.POSITIVE_INFINITY;
+  let maxVisualX = Number.NEGATIVE_INFINITY;
+  let maxVisualY = TREE_START_Y + NODE_HEIGHT;
+
+  for (const node of flatNodes) {
+    minVisualX = Math.min(minVisualX, node.x);
+    maxVisualX = Math.max(maxVisualX, node.x + NODE_WIDTH);
+    maxVisualY = Math.max(maxVisualY, node.y + NODE_HEIGHT);
+  }
+
+  for (const edge of edges) {
+    if (edge.kind === 'chain-spine') {
+      minVisualX = Math.min(minVisualX, edge.x - 2);
+      maxVisualX = Math.max(maxVisualX, edge.x + 2);
+    } else if (edge.kind === 'mentor' && showMentorship) {
+      const sameRow = Math.abs(edge.fromY - edge.toY) < NODE_HEIGHT + 16;
+      if (sameRow) {
+        maxVisualY = Math.max(maxVisualY, Math.max(edge.fromY, edge.toY) + 36);
+      }
+    }
+  }
+
+  if (!Number.isFinite(minVisualX) || !Number.isFinite(maxVisualX)) {
+    minVisualX = 0;
+    maxVisualX = NODE_WIDTH;
+  }
+
+  let canvasWidth: number;
+  let shiftX: number;
+
+  if (rootNodes.length === 1) {
+    // Keep single root node directly centered under the "Department Structure" banner
+    // while wrapping the left/right tree tightly with CANVAS_MARGIN.
+    const rootCenterX = rootNodes[0].x + NODE_WIDTH / 2;
+    const leftHalf = Math.max(MIN_CANVAS_CONTENT_WIDTH / 2, rootCenterX - minVisualX);
+    const rightHalf = Math.max(MIN_CANVAS_CONTENT_WIDTH / 2, maxVisualX - rootCenterX);
+    const halfContentWidth = Math.ceil(Math.max(leftHalf, rightHalf));
+    canvasWidth = halfContentWidth * 2 + CANVAS_MARGIN * 2;
+    shiftX = Math.round(canvasWidth / 2 - rootCenterX);
+  } else {
+    const visualSpan = Math.max(1, maxVisualX - minVisualX);
+    const contentWidth = Math.max(MIN_CANVAS_CONTENT_WIDTH, Math.ceil(visualSpan));
+    canvasWidth = contentWidth + CANVAS_MARGIN * 2;
+    shiftX = Math.round((canvasWidth - visualSpan) / 2 - minVisualX);
+  }
+
+  if (shiftX !== 0) {
+    for (const node of flatNodes) {
+      node.x += shiftX;
+    }
+    for (const edge of edges) {
+      if (edge.kind === 'orthogonal-down' || edge.kind === 'chain-branch' || edge.kind === 'mentor') {
+        edge.fromX += shiftX;
+        edge.toX += shiftX;
+      } else if (edge.kind === 'straight-down' || edge.kind === 'chain-spine') {
+        edge.x += shiftX;
+      }
+    }
+  }
+
+  const canvasHeight = Math.ceil(maxVisualY) + CANVAS_MARGIN;
+
   return {
     nodes: flatNodes,
     edges,
@@ -672,7 +752,7 @@ const PortraitFrame: React.FC<PortraitFrameProps> = ({ name, avatarUrl, forcedLi
     setFittedSrc(avatarUrl);
     if (!avatarUrl) return;
     let cancelled = false;
-    fitPortraitUrlToSquare(avatarUrl, 192).then((nextUrl) => {
+    fitPortraitUrlToSquare(avatarUrl).then((nextUrl) => {
       if (!cancelled) {
         setFittedSrc(nextUrl);
       }
@@ -740,16 +820,26 @@ export const OrgChartView: React.FC = () => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const exportRef = useRef<HTMLDivElement>(null);
 
+  const [showMentorship, setShowMentorship] = useState(false);
+  const [arrangement, setArrangement] = useState<OrgArrangement>('balanced');
+
   const layout = useMemo(
-    () => buildOrgLayout(state.users, state.vacantRoles ?? [], state.positions),
-    [state.users, state.vacantRoles, state.positions]
+    () =>
+      buildOrgLayout(
+        state.users,
+        state.vacantRoles ?? [],
+        state.positions,
+        showMentorship,
+        arrangement
+      ),
+    [state.users, state.vacantRoles, state.positions, showMentorship, arrangement]
   );
 
   const [zoom, setZoom] = useState<number>(0.85);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
-  const [showMentorship, setShowMentorship] = useState(false);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [photoPreview, setPhotoPreview] = useState<{ name: string; url: string } | null>(null);
   const [exporting, setExporting] = useState(false);
 
   // Edit mode (default OFF, permission-gated)
@@ -1099,42 +1189,62 @@ export const OrgChartView: React.FC = () => {
     deleteVacantRole(vacant.id);
   };
 
-  const captureChartAsJpegDataUrl = async (): Promise<string | null> => {
+  const captureChartAsPngDataUrl = async (): Promise<string | null> => {
     if (!exportRef.current) return null;
+    if (document.fonts?.ready) {
+      await document.fonts.ready.catch(() => undefined);
+    }
     const imgs = Array.from(exportRef.current.querySelectorAll('img'));
     await Promise.all(
-      imgs.map((img) =>
-        img.complete
-          ? Promise.resolve()
-          : new Promise<void>((resolve) => {
-              img.onload = () => resolve();
-              img.onerror = () => resolve();
-            })
-      )
+      imgs.map(async (img) => {
+        if (!img.complete) {
+          await new Promise<void>((resolve) => {
+            img.onload = () => resolve();
+            img.onerror = () => resolve();
+          });
+        }
+        if (typeof img.decode === 'function') {
+          await img.decode().catch(() => undefined);
+        }
+      })
     );
-    return toJpeg(exportRef.current, {
-      quality: 0.96,
-      pixelRatio: 2,
+
+    const maxDim = Math.max(layout.width, layout.height);
+    const area = Math.max(1, layout.width * layout.height);
+    const maxRatioByDim = maxDim > 0 ? 10000 / maxDim : 4;
+    const maxRatioByArea = Math.sqrt(48_000_000 / area);
+    const pixelRatio = Math.max(
+      2,
+      Math.min(4, Number(Math.min(maxRatioByDim, maxRatioByArea).toFixed(2)))
+    );
+
+    const baseOpts = {
+      pixelRatio,
       backgroundColor: '#FFFFFF',
       width: layout.width,
       height: layout.height,
-      skipFonts: true,
-    });
+    };
+
+    try {
+      return await toPng(exportRef.current, { ...baseOpts, skipFonts: false });
+    } catch {
+      return await toPng(exportRef.current, { ...baseOpts, skipFonts: true });
+    }
   };
 
-  const handleExportJpeg = async () => {
+  const handleExportPng = async () => {
     if (layout.nodes.length === 0) return;
     setExporting(true);
     try {
-      const dataUrl = await captureChartAsJpegDataUrl();
+      const dataUrl = await captureChartAsPngDataUrl();
       if (!dataUrl) return;
       const link = document.createElement('a');
-      link.download = 'department-structure-org-chart.jpg';
+      link.download = 'department-structure-org-chart.png';
       link.href = dataUrl;
       link.click();
-      notify('Exported high-resolution A4 Landscape Org Chart JPEG');
+      notify('Exported high-resolution Org Chart PNG');
     } catch {
-      notify('Failed to export JPEG', 'error');
+      notify('Failed to export image', 'error');
     } finally {
       setExporting(false);
     }
@@ -1144,27 +1254,41 @@ export const OrgChartView: React.FC = () => {
     if (layout.nodes.length === 0) return;
     setExporting(true);
     try {
-      const dataUrl = await captureChartAsJpegDataUrl();
+      const dataUrl = await captureChartAsPngDataUrl();
       if (!dataUrl) return;
-      const pdf = new jsPDF({
-        orientation: 'landscape',
-        unit: 'mm',
-        format: 'a4',
-      });
-      const pageW = pdf.internal.pageSize.getWidth();
-      const pageH = pdf.internal.pageSize.getHeight();
-      const margin = 6;
-      const availW = pageW - margin * 2;
-      const availH = pageH - margin * 2;
-      const scale = Math.min(availW / layout.width, availH / layout.height);
-      const drawW = layout.width * scale;
-      const drawH = layout.height * scale;
-      const offsetX = (pageW - drawW) / 2;
-      const offsetY = (pageH - drawH) / 2;
 
-      pdf.addImage(dataUrl, 'JPEG', offsetX, offsetY, drawW, drawH, undefined, 'FAST');
+      // Match the PDF page aspect ratio to the tight chart dimensions so there is no wasted whitespace
+      const pxToMm = 0.264583;
+      const marginMm = 4;
+      const rawW = layout.width * pxToMm;
+      const rawH = layout.height * pxToMm;
+      const targetLongestMm = Math.max(210, Math.min(380, Math.max(rawW, rawH)));
+      const scaleToMm = targetLongestMm / Math.max(rawW, rawH);
+      const contentW = rawW * scaleToMm;
+      const contentH = rawH * scaleToMm;
+      const pageW = contentW + marginMm * 2;
+      const pageH = contentH + marginMm * 2;
+
+      const pdf = new jsPDF({
+        orientation: pageW >= pageH ? 'landscape' : 'portrait',
+        unit: 'mm',
+        format: [pageW, pageH],
+        compress: true,
+      });
+
+      const actualPageW = pdf.internal.pageSize.getWidth();
+      const actualPageH = pdf.internal.pageSize.getHeight();
+      const availW = actualPageW - marginMm * 2;
+      const availH = actualPageH - marginMm * 2;
+      const fitScale = Math.min(availW / layout.width, availH / layout.height);
+      const drawW = layout.width * fitScale;
+      const drawH = layout.height * fitScale;
+      const offsetX = (actualPageW - drawW) / 2;
+      const offsetY = (actualPageH - drawH) / 2;
+
+      pdf.addImage(dataUrl, 'PNG', offsetX, offsetY, drawW, drawH, undefined, 'FAST');
       pdf.save('department-structure-org-chart.pdf');
-      notify('Exported A4 Landscape PDF');
+      notify('Exported high-resolution tight-fit Org Chart PDF');
     } catch {
       notify('Failed to export PDF', 'error');
     } finally {
@@ -1217,21 +1341,21 @@ export const OrgChartView: React.FC = () => {
           forcedLight ? 'bg-white text-slate-900' : 'bg-transparent text-slate-900 dark:text-slate-100'
         }`}
       >
-        {/* Top Centered "Department Structure" Banner with Equal 48px Outer Margins */}
+        {/* Top Centered "Department Structure" Banner with Tight Outer Margins */}
         <div
           style={{ left: CANVAS_MARGIN, right: CANVAS_MARGIN, top: CANVAS_MARGIN, height: BANNER_HEIGHT }}
-          className="absolute flex items-center gap-6"
+          className="absolute flex items-center gap-4"
         >
           <div className={`flex-1 h-[2px] ${forcedLight ? 'bg-blue-600' : 'bg-blue-600 dark:bg-blue-500'}`} />
           <div
-            className={`px-8 py-2.5 rounded-xl text-center shadow-sm shrink-0 ${
+            className={`px-6 py-1.5 rounded-xl text-center shadow-sm shrink-0 ${
               forcedLight ? 'bg-blue-600 text-white' : 'bg-blue-600 dark:bg-blue-500 text-white'
             }`}
           >
-            <div className="text-[14.5px] font-display font-semibold leading-tight tracking-tight">
+            <div className="text-[13.5px] font-display font-semibold leading-tight tracking-tight">
               Department
             </div>
-            <div className="text-[14.5px] font-display font-semibold leading-tight tracking-tight">
+            <div className="text-[13.5px] font-display font-semibold leading-tight tracking-tight">
               Structure
             </div>
           </div>
@@ -1460,6 +1584,17 @@ export const OrgChartView: React.FC = () => {
             user.id !== dragSession.userId &&
             !invalidDropUserIds.has(user.id);
 
+          const tierAccentCls =
+            node.depth === 0
+              ? forcedLight
+                ? 'border-t-[3px] border-t-blue-600'
+                : 'border-t-[3px] border-t-blue-600 dark:border-t-blue-500'
+              : node.children.length > 0
+              ? forcedLight
+                ? 'border-t-[3px] border-t-sky-500'
+                : 'border-t-[3px] border-t-sky-500 dark:border-t-sky-400'
+              : '';
+
           return (
             <div
               key={user.id}
@@ -1500,9 +1635,9 @@ export const OrgChartView: React.FC = () => {
                 height: NODE_HEIGHT,
                 paddingTop: CARD_TOP_PAD,
               }}
-              className={`group absolute rounded-xl border px-2 pb-1.5 flex flex-col items-center text-center overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              className={`group absolute rounded-xl border px-2 pb-1.5 flex flex-col items-center text-center overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${tierAccentCls} ${
                 forcedLight
-                  ? 'border-slate-200 bg-white'
+                  ? 'border-slate-300 bg-white shadow-xs'
                   : effectiveEditMode
                   ? `cursor-grab active:cursor-grabbing transition-all ${
                       isBeingDragged
@@ -1631,6 +1766,52 @@ export const OrgChartView: React.FC = () => {
             <span>Fit View</span>
           </button>
 
+          <div
+            role="group"
+            aria-label="Organization chart arrangement"
+            className="inline-flex items-center rounded-lg border border-neutral-200 dark:border-zinc-800 bg-neutral-50 dark:bg-zinc-900/70 p-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setArrangement('balanced')}
+              aria-pressed={arrangement === 'balanced'}
+              title="Keep team managers centered and balance peers outward by position rank and seniority"
+              className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                arrangement === 'balanced'
+                  ? 'bg-white dark:bg-zinc-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              Balanced
+            </button>
+            <button
+              type="button"
+              onClick={() => setArrangement('rank-ltr')}
+              aria-pressed={arrangement === 'rank-ltr'}
+              title="Arrange branches left-to-right by position rank and seniority"
+              className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                arrangement === 'rank-ltr'
+                  ? 'bg-white dark:bg-zinc-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              L→R
+            </button>
+            <button
+              type="button"
+              onClick={() => setArrangement('rank-rtl')}
+              aria-pressed={arrangement === 'rank-rtl'}
+              title="Arrange branches right-to-left by position rank and seniority"
+              className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                arrangement === 'rank-rtl'
+                  ? 'bg-white dark:bg-zinc-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
+              }`}
+            >
+              R→L
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => setShowMentorship((prev) => !prev)}
@@ -1691,11 +1872,11 @@ export const OrgChartView: React.FC = () => {
           <button
             type="button"
             disabled={exporting}
-            onClick={handleExportJpeg}
+            onClick={handleExportPng}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-zinc-800 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-zinc-900 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <FileImage className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-            <span>{exporting ? 'Exporting...' : 'Export JPEG'}</span>
+            <span>{exporting ? 'Exporting...' : 'Export PNG'}</span>
           </button>
           <button
             type="button"
@@ -1787,7 +1968,7 @@ export const OrgChartView: React.FC = () => {
         </div>
       )}
 
-      {/* Hidden Unclipped Forced-Light Export Stage (A4 Landscape 1.414:1, 2x Resolution Capture) */}
+      {/* Hidden Unclipped Forced-Light Export Stage (Tight Content Bounds, High-DPI Capture) */}
       <div aria-hidden="true" className="fixed -left-[99999px] top-0 pointer-events-none">
         <div ref={exportRef} style={{ width: layout.width, height: layout.height }}>
           {renderTreeScene(true)}
@@ -1901,10 +2082,10 @@ export const OrgChartView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex justify-end">
           <div className="fixed inset-0 bg-black/60" onClick={() => setSelectedUserId(null)} />
           <div className="relative z-10 w-full max-w-md bg-white dark:bg-[#0A0A0C] border-l border-neutral-200 dark:border-zinc-800 h-full flex flex-col shadow-2xl">
-            <div className="px-6 py-4 border-b border-neutral-200 dark:border-zinc-800 flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b border-neutral-200 dark:border-zinc-800 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-display font-semibold text-neutral-900 dark:text-neutral-100">
                 <FileText className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                <span>Staff Quick-View</span>
+                <span>Staff Profile</span>
               </div>
               <button
                 type="button"
@@ -1916,76 +2097,133 @@ export const OrgChartView: React.FC = () => {
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6 space-y-6">
-              <div className="flex items-center gap-4">
-                <UserAvatar name={selectedUser.fullName} avatarUrl={selectedUser.avatarUrl} size="xl" />
-                <div>
-                  <h3 className="text-lg font-display font-bold text-neutral-900 dark:text-neutral-100">
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              <div className="flex items-center gap-3.5">
+                {selectedUser.avatarUrl ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPhotoPreview({ name: selectedUser.fullName, url: selectedUser.avatarUrl })
+                    }
+                    title="View full-resolution photo"
+                    className="group relative shrink-0 rounded-full focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    <UserAvatar
+                      name={selectedUser.fullName}
+                      avatarUrl={selectedUser.avatarUrl}
+                      size="xl"
+                    />
+                    <span className="absolute -bottom-0.5 -right-0.5 h-5 w-5 rounded-full bg-white dark:bg-zinc-900 border border-neutral-200 dark:border-zinc-700 flex items-center justify-center text-neutral-600 dark:text-neutral-300 shadow-xs group-hover:text-blue-600 dark:group-hover:text-blue-400">
+                      <ZoomIn className="h-3 w-3" />
+                    </span>
+                  </button>
+                ) : (
+                  <UserAvatar
+                    name={selectedUser.fullName}
+                    avatarUrl={selectedUser.avatarUrl}
+                    size="xl"
+                  />
+                )}
+                <div className="min-w-0">
+                  <h3 className="text-base font-display font-bold text-neutral-900 dark:text-neutral-100 truncate">
                     {selectedUser.fullName}
                   </h3>
-                  <p className="text-sm font-medium text-blue-600 dark:text-blue-400">
+                  <p className="text-xs font-medium text-blue-600 dark:text-blue-400 truncate">
                     {state.positions.find((p) => p.id === selectedUser.positionId)?.title ??
                       (selectedUser.roleIds.includes('role-admin') ? 'Administrator' : 'Staff Member')}
                   </p>
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
                     {selectedUser.department} · Started{' '}
-                    <span className="font-mono-tabular">{selectedUser.startDate}</span>
+                    <span className="font-mono-tabular">
+                      {selectedUser.startDate}
+                      {selectedUser.startDate ? ` (${formatTenure(selectedUser.startDate)})` : ''}
+                    </span>
                   </p>
                 </div>
               </div>
 
               {selectedUser.bio && (
-                <p className="text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">
                   {selectedUser.bio}
                 </p>
               )}
 
-              <div className="space-y-3 pt-3 border-t border-neutral-100 dark:border-zinc-800 text-sm">
-                <div className="flex items-center gap-3 text-neutral-600 dark:text-neutral-300">
-                  <Mail className="h-4 w-4 text-neutral-400 shrink-0" />
+              <div className="space-y-2 pt-3 border-t border-neutral-100 dark:border-zinc-800 text-xs">
+                <div className="flex items-center gap-2.5 text-neutral-600 dark:text-neutral-300">
+                  <Mail className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
                   <span className="truncate">{selectedUser.email}</span>
                 </div>
-                <div className="flex items-center gap-3 text-neutral-600 dark:text-neutral-300">
-                  <Phone className="h-4 w-4 text-neutral-400 shrink-0" />
+                <div className="flex items-center gap-2.5 text-neutral-600 dark:text-neutral-300">
+                  <Phone className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
                   <span className="font-mono-tabular">{selectedUser.phone || 'Not provided'}</span>
                 </div>
-                <div className="flex items-center gap-3 text-neutral-600 dark:text-neutral-300">
-                  <MapPin className="h-4 w-4 text-neutral-400 shrink-0" />
+                <div className="flex items-center gap-2.5 text-neutral-600 dark:text-neutral-300">
+                  <MapPin className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
                   <span>{selectedUser.location || 'HQ'}</span>
                 </div>
               </div>
 
-              <div className="space-y-3 pt-4 border-t border-neutral-100 dark:border-zinc-800 text-xs">
-                <div>
-                  <span className="text-neutral-500 dark:text-neutral-400">Direct Manager:</span>
-                  <div className="mt-1 font-medium text-neutral-900 dark:text-neutral-100">
-                    {selectedUser.managerId
-                      ? state.users.find((u) => u.id === selectedUser.managerId)?.fullName ?? 'None'
-                      : 'Top-Level Root'}
+              <div className="space-y-2.5 pt-3 border-t border-neutral-100 dark:border-zinc-800 text-xs">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <span className="text-[11px] text-neutral-500 dark:text-neutral-400">Direct Manager</span>
+                    <div className="mt-0.5 font-medium text-neutral-900 dark:text-neutral-100">
+                      {selectedUser.managerId ? (
+                        (() => {
+                          const mgr = state.users.find((u) => u.id === selectedUser.managerId);
+                          return mgr ? (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedUserId(mgr.id)}
+                              className="text-left hover:text-blue-600 dark:hover:text-blue-400 underline-offset-2 hover:underline"
+                            >
+                              {mgr.fullName}
+                            </button>
+                          ) : (
+                            'None'
+                          );
+                        })()
+                      ) : (
+                        'Top-Level Root'
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="text-[11px] text-neutral-500 dark:text-neutral-400">Assigned Mentor</span>
+                    <div className="mt-0.5 font-medium text-neutral-900 dark:text-neutral-100 flex items-center gap-1">
+                      <UserCheck className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400 shrink-0" />
+                      {selectedUser.mentorId ? (
+                        (() => {
+                          const mnt = state.users.find((u) => u.id === selectedUser.mentorId);
+                          return mnt ? (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedUserId(mnt.id)}
+                              className="text-left hover:text-blue-600 dark:hover:text-blue-400 underline-offset-2 hover:underline truncate"
+                            >
+                              {mnt.fullName}
+                            </button>
+                          ) : (
+                            <span>None</span>
+                          );
+                        })()
+                      ) : (
+                        <span className="text-neutral-400 font-normal">None assigned</span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
                 <div>
-                  <span className="text-neutral-500 dark:text-neutral-400">Assigned Mentor:</span>
-                  <div className="mt-1 font-medium text-neutral-900 dark:text-neutral-100 flex items-center gap-1.5">
-                    <UserCheck className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
-                    <span>
-                      {selectedUser.mentorId
-                        ? state.users.find((u) => u.id === selectedUser.mentorId)?.fullName ?? 'None'
-                        : 'None assigned'}
-                    </span>
-                  </div>
-                </div>
-
-                <div>
-                  <span className="text-neutral-500 dark:text-neutral-400">Direct Reports:</span>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  <span className="text-[11px] text-neutral-500 dark:text-neutral-400">Direct Reports</span>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
                     {selectedDirectReports.map((rep) => (
                       <button
                         key={rep.id}
                         type="button"
                         onClick={() => setSelectedUserId(rep.id)}
-                        className="px-2.5 py-1 rounded-md border border-neutral-200 dark:border-zinc-800 hover:border-blue-500 text-neutral-700 dark:text-neutral-200"
+                        className="px-2 py-0.5 rounded-md border border-neutral-200 dark:border-zinc-800 hover:border-blue-500 text-neutral-700 dark:text-neutral-200"
                       >
                         {rep.fullName}
                       </button>
@@ -1997,12 +2235,111 @@ export const OrgChartView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="pt-4 border-t border-neutral-100 dark:border-zinc-800 text-[11px] text-neutral-400">
+              {(selectedUser.positionHistory ?? []).length > 0 && (
+                <div className="space-y-2.5 pt-3 border-t border-neutral-100 dark:border-zinc-800">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                    <Briefcase className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Career History</span>
+                  </div>
+                  <div className="relative ml-2 pl-4 space-y-2.5">
+                    {[...(selectedUser.positionHistory ?? [])]
+                      .sort((a, b) => (a.isCurrent === b.isCurrent ? (b.startDate || '').localeCompare(a.startDate || '') : a.isCurrent ? -1 : 1))
+                      .map((entry, idx, arr) => (
+                        <div key={entry.id} className="relative">
+                          {idx < arr.length - 1 && (
+                            <span
+                              aria-hidden="true"
+                              className="absolute -left-4 top-2.5 bottom-[-12px] w-px bg-neutral-200 dark:bg-zinc-800"
+                            />
+                          )}
+                          <span
+                            aria-hidden="true"
+                            className={`absolute -left-[19px] top-1 h-2 w-2 rounded-full ${
+                              entry.isCurrent
+                                ? 'bg-blue-600 dark:bg-blue-400'
+                                : 'bg-neutral-400 dark:bg-zinc-600'
+                            }`}
+                          />
+                          <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                            {entry.title}
+                          </div>
+                          <div className="text-[11px] text-neutral-500 dark:text-neutral-400 font-mono-tabular">
+                            {entry.changeType} · {formatMonthYear(entry.startDate)} –{' '}
+                            {entry.isCurrent ? 'Present' : formatMonthYear(entry.endDate)}
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {(() => {
+                const earned = state.enrollments.filter(
+                  (e) => e.userId === selectedUser.id && e.passed
+                );
+                if (earned.length === 0) return null;
+                return (
+                  <div className="space-y-2 pt-3 border-t border-neutral-100 dark:border-zinc-800">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                      <Award className="h-3.5 w-3.5 text-amber-500" />
+                      <span>Earned Certifications ({earned.length})</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {earned.map((enr) => {
+                        const crs = state.courses.find((c) => c.id === enr.courseId);
+                        return (
+                          <div
+                            key={enr.id}
+                            className="rounded-lg border border-neutral-200 dark:border-zinc-800 px-2.5 py-1.5 text-xs flex items-center justify-between gap-2"
+                          >
+                            <span className="font-medium text-neutral-800 dark:text-neutral-200 truncate">
+                              {crs?.title ?? 'Course'}
+                            </span>
+                            <span className="text-[11px] font-mono-tabular text-neutral-400 shrink-0">
+                              {enr.completedAt?.slice(0, 10) ?? ''}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="pt-3 border-t border-neutral-100 dark:border-zinc-800 text-[11px] text-neutral-400">
                 {canEditOrg
                   ? 'Toggle Edit Mode in the toolbar to drag reporting lines or manage vacant roles.'
                   : 'Org Chart quick-view is read-only. Manage reporting lines in Staff Directory.'}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Resolution Portrait Lightbox */}
+      {photoPreview && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/80" onClick={() => setPhotoPreview(null)} />
+          <div className="relative z-10 max-w-2xl rounded-xl border border-neutral-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] p-3 shadow-2xl">
+            <div className="flex items-center justify-between gap-3 pb-2.5 px-1">
+              <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100 truncate">
+                {photoPreview.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPhotoPreview(null)}
+                className="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                aria-label="Close photo preview"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <img
+              src={photoPreview.url}
+              alt={photoPreview.name}
+              referrerPolicy="no-referrer"
+              className="max-h-[78vh] max-w-[85vw] rounded-lg object-contain bg-neutral-100 dark:bg-zinc-900"
+            />
           </div>
         </div>
       )}

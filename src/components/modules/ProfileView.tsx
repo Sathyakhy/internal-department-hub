@@ -83,9 +83,9 @@ export const ProfileView: React.FC = () => {
                 previewAspect="square"
                 previewFit="cover"
                 optimizeOptions={{
-                  maxWidth: 400,
-                  maxHeight: 400,
-                  quality: 0.88,
+                  maxWidth: 2400,
+                  maxHeight: 2400,
+                  quality: 0.94,
                   squareCoverCrop: true,
                   trimBorder: true,
                 }}

@@ -655,7 +655,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const compactImageIfNeeded = async (
       dataUrl: string,
       thresholdBytes: number,
-      options: { maxWidth: number; maxHeight: number; quality: number; preserveTransparency?: boolean }
+      options: {
+        maxWidth: number;
+        maxHeight: number;
+        quality: number;
+        preserveTransparency?: boolean;
+        outputMime?: 'image/jpeg' | 'image/webp' | 'image/png';
+      }
     ): Promise<string> => {
       if (
         !dataUrl ||
@@ -713,10 +719,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       snapshot.users.map(async (u) => {
         if (!u.avatarUrl?.startsWith('data:')) return u;
         let nextAvatar = await uploadDataUrl(u.avatarUrl, `avatar-${u.id}`);
-        nextAvatar = await compactImageIfNeeded(nextAvatar, 12_000, {
-          maxWidth: 160,
-          maxHeight: 160,
-          quality: 0.72,
+        nextAvatar = await compactImageIfNeeded(nextAvatar, 280_000, {
+          maxWidth: 1600,
+          maxHeight: 1600,
+          quality: 0.92,
+          outputMime: 'image/webp',
         });
         if (nextAvatar !== u.avatarUrl) {
           changed = true;

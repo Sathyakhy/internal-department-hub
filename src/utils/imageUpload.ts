@@ -19,10 +19,20 @@ function isNearWhiteOrTransparent(r: number, g: number, b: number, a: number): b
  */
 export function renderFittedSquarePortrait(
   img: HTMLImageElement,
-  targetSize: number,
-  options: { trimBorder?: boolean; quality?: number; outputMime?: 'image/jpeg' | 'image/png' } = {}
+  targetSize = 0,
+  options: {
+    trimBorder?: boolean;
+    quality?: number;
+    outputMime?: 'image/jpeg' | 'image/png' | 'image/webp';
+    skipIfAlreadyCleanSquare?: boolean;
+  } = {}
 ): string | null {
-  const { trimBorder = true, quality = 0.9, outputMime = 'image/jpeg' } = options;
+  const {
+    trimBorder = true,
+    quality = 0.94,
+    outputMime = 'image/webp',
+    skipIfAlreadyCleanSquare = false,
+  } = options;
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
   if (srcW <= 0 || srcH <= 0) return null;
@@ -31,6 +41,7 @@ export function renderFittedSquarePortrait(
   let cropY = 0;
   let cropW = srcW;
   let cropH = srcH;
+  let borderTrimmed = false;
 
   if (trimBorder) {
     try {
@@ -90,11 +101,12 @@ export function renderFittedSquarePortrait(
 
         const trimmedW = right - left + 1;
         const trimmedH = bottom - top + 1;
-        if (trimmedW >= pw * 0.25 && trimmedH >= ph * 0.25) {
+        if (trimmedW >= pw * 0.25 && trimmedH >= ph * 0.25 && (left > 0 || right < pw - 1 || top > 0 || bottom < ph - 1)) {
           cropX = Math.floor(left / probeScale);
           cropY = Math.floor(top / probeScale);
           cropW = Math.min(srcW - cropX, Math.ceil(trimmedW / probeScale));
           cropH = Math.min(srcH - cropY, Math.ceil(trimmedH / probeScale));
+          borderTrimmed = true;
         }
       }
     } catch {
@@ -106,22 +118,38 @@ export function renderFittedSquarePortrait(
   const side = Math.min(cropW, cropH);
   if (side <= 0) return null;
 
+  const cap = targetSize > 0 ? targetSize : 2400;
+  if (
+    skipIfAlreadyCleanSquare &&
+    !borderTrimmed &&
+    Math.abs(srcW - srcH) <= 2 &&
+    side <= cap
+  ) {
+    return null;
+  }
+
   const sx = cropW > side ? cropX + (cropW - side) / 2 : cropX;
   const sy = cropH > side ? cropY + (cropH - side) * 0.12 : cropY;
 
-  const outSize = Math.max(1, Math.min(targetSize, Math.round(side * 2)));
+  const outSize = Math.max(1, Math.min(cap, Math.round(side)));
   const outCanvas = document.createElement('canvas');
   outCanvas.width = outSize;
   outCanvas.height = outSize;
   const outCtx = outCanvas.getContext('2d');
   if (!outCtx) return null;
 
+  outCtx.imageSmoothingEnabled = true;
+  outCtx.imageSmoothingQuality = 'high';
   outCtx.fillStyle = '#e2e8f0';
   outCtx.fillRect(0, 0, outSize, outSize);
   outCtx.drawImage(img, sx, sy, side, side, 0, 0, outSize, outSize);
 
   try {
-    return outCanvas.toDataURL(outputMime, quality);
+    const encoded = outCanvas.toDataURL(outputMime, quality);
+    if (outputMime === 'image/webp' && !encoded.startsWith('data:image/webp')) {
+      return outCanvas.toDataURL('image/jpeg', quality);
+    }
+    return encoded;
   } catch {
     return null;
   }
@@ -130,13 +158,13 @@ export function renderFittedSquarePortrait(
 const fittedPortraitCache = new Map<string, string>();
 
 /**
- * Loads an avatar URL and returns a tight 1:1 square border-trimmed data URL
- * for seamless edge-to-edge rendering and JPEG/PDF export in the Org Chart.
- * Returns the original URL if CORS prevents pixel/canvas export.
+ * Loads an avatar URL and returns a tight 1:1 border-trimmed data URL
+ * preserving original portrait resolution (up to 2400px) with WebP optimization,
+ * or returns the original data URL untouched if already clean and square.
  */
 export async function fitPortraitUrlToSquare(
   avatarUrl: string,
-  targetSize = 192
+  targetSize = 0
 ): Promise<string> {
   if (!avatarUrl || typeof document === 'undefined') return avatarUrl;
   const cacheKey = `${targetSize}:${avatarUrl}`;
@@ -156,13 +184,15 @@ export async function fitPortraitUrlToSquare(
     img.onload = () => {
       const fitted = renderFittedSquarePortrait(img, targetSize, {
         trimBorder: true,
-        quality: 0.92,
-        outputMime: 'image/jpeg',
+        quality: 0.95,
+        outputMime: 'image/webp',
+        skipIfAlreadyCleanSquare: isDataUrl,
       });
       if (fitted) {
         fittedPortraitCache.set(cacheKey, fitted);
         resolve(fitted);
       } else {
+        fittedPortraitCache.set(cacheKey, avatarUrl);
         resolve(avatarUrl);
       }
     };
@@ -176,9 +206,9 @@ export async function readAndOptimizeImage(
   options: OptimizeImageOptions = {}
 ): Promise<string> {
   const {
-    maxWidth = 640,
-    maxHeight = 640,
-    quality = 0.88,
+    maxWidth = 2400,
+    maxHeight = 2400,
+    quality = 0.94,
     preserveTransparency = false,
     squareCoverCrop = false,
     trimBorder = false,
@@ -210,12 +240,15 @@ export async function readAndOptimizeImage(
         const fitted = renderFittedSquarePortrait(img, Math.min(maxWidth, maxHeight), {
           trimBorder,
           quality,
-          outputMime: preserveTransparency ? 'image/png' : 'image/jpeg',
+          outputMime: preserveTransparency ? 'image/png' : 'image/webp',
+          skipIfAlreadyCleanSquare: true,
         });
         if (fitted) {
-          resolve(fitted);
+          resolve(fitted.length < rawDataUrl.length || trimBorder || Math.abs(img.width - img.height) > 2 ? fitted : rawDataUrl);
           return;
         }
+        resolve(rawDataUrl);
+        return;
       }
 
       let { width, height } = img;
@@ -228,6 +261,11 @@ export async function readAndOptimizeImage(
       width = Math.max(1, Math.round(width * scale));
       height = Math.max(1, Math.round(height * scale));
 
+      if (scale === 1 && rawDataUrl.length < 350_000) {
+        resolve(rawDataUrl);
+        return;
+      }
+
       const canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
@@ -237,14 +275,18 @@ export async function readAndOptimizeImage(
         return;
       }
 
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(img, 0, 0, width, height);
 
-      const usePng =
-        preserveTransparency || file.type === 'image/png' || file.type === 'image/webp';
-      const outputMime = usePng ? 'image/png' : 'image/jpeg';
+      const usePng = preserveTransparency || file.type === 'image/png';
+      const outputMime = usePng ? 'image/png' : 'image/webp';
       try {
-        const result = canvas.toDataURL(outputMime, quality);
-        resolve(result);
+        let result = canvas.toDataURL(outputMime, quality);
+        if (outputMime === 'image/webp' && !result.startsWith('data:image/webp')) {
+          result = canvas.toDataURL('image/jpeg', quality);
+        }
+        resolve(result.length > 0 && result.length < rawDataUrl.length ? result : rawDataUrl);
       } catch {
         resolve(rawDataUrl);
       }
